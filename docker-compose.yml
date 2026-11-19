@@ -1,0 +1,61 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    env_file:
+      - backend/.env
+    environment:
+      DATA_FILE: /data/store.json
+    ports:
+      - "4000:4000"
+    volumes:
+      - agri-market-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:4000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  buyer-web-app:
+    build:
+      context: .
+      dockerfile: buyer-web-app/Dockerfile
+    environment:
+      NEXT_PUBLIC_API_BASE_URL: http://localhost:4000
+    ports:
+      - "3000:3000"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  farmer-app:
+    build:
+      context: .
+      dockerfile: farmer-app/Dockerfile
+    environment:
+      EXPO_PUBLIC_API_BASE_URL: http://localhost:4000
+    ports:
+      - "8081:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+  agent-app:
+    build:
+      context: .
+      dockerfile: agent-app/Dockerfile
+    environment:
+      EXPO_PUBLIC_API_BASE_URL: http://localhost:4000
+    ports:
+      - "8082:80"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  agri-market-data:

@@ -1,0 +1,244 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
+import type { CircularFertilizerOrder, Farmer, HarvestBatch, MarketPrice, Order } from "@circular/shared";
+import { api } from "./src/api";
+
+type Screen = "Home" | "List produce" | "Prices" | "Fertilizer" | "Payouts" | "Profile";
+type FarmerForm = Pick<Farmer, "fullName" | "phoneNumber" | "preferredLanguage" | "region" | "district" | "community" | "momoNetwork" | "momoNumber">;
+type TextFieldProps = { label: string; value: string; onChangeText: (value: string) => void; keyboardType?: "default" | "numeric" | "phone-pad"; multiline?: boolean };
+
+const API_ERROR = "Unable to connect to the marketplace. Check your connection and try again.";
+const styles = {
+  field: { backgroundColor: "white", borderWidth: 1, borderColor: "#a3b18a", borderRadius: 10, padding: 12, marginTop: 6, fontSize: 16 },
+  label: { fontWeight: "700" as const, color: "#344e41", marginTop: 12 },
+  card: { backgroundColor: "white", padding: 16, borderRadius: 12, marginVertical: 6, borderWidth: 1, borderColor: "#d8e2cf" }
+};
+
+function Field({ label, value, onChangeText, keyboardType, multiline }: TextFieldProps) {
+  return <><Text style={styles.label}>{label}</Text><TextInput value={value} onChangeText={onChangeText} keyboardType={keyboardType} multiline={multiline} style={[styles.field, multiline ? { minHeight: 90, textAlignVertical: "top" as const } : {}]} /></>;
+}
+
+function Button({ title, onPress, secondary = false, disabled = false }: { title: string; onPress: () => void; secondary?: boolean; disabled?: boolean }) {
+  return <Pressable disabled={disabled} onPress={onPress} style={{ backgroundColor: secondary ? "#e9f5db" : "#1b4332", opacity: disabled ? 0.6 : 1, padding: 14, borderRadius: 10, marginTop: 12 }}>
+    <Text style={{ textAlign: "center", fontSize: 16, fontWeight: "800", color: secondary ? "#1b4332" : "white" }}>{title}</Text>
+  </Pressable>;
+}
+
+export default function App() {
+  const [screen, setScreen] = useState<Screen>("Home");
+  const [farmer, setFarmer] = useState<Farmer | null>(null);
+  const [form, setForm] = useState<FarmerForm>({
+    fullName: "", phoneNumber: "", preferredLanguage: "en", region: "Volta", district: "", community: "",
+    momoNetwork: "MTN", momoNumber: ""
+  });
+  const [prices, setPrices] = useState<MarketPrice[]>([]);
+  const [batches, setBatches] = useState<HarvestBatch[]>([]);
+  const [orders, setOrders] = useState<(Order & { buyerName?: string; createdAt?: string })[]>([]);
+  const [fertOrders, setFertOrders] = useState<CircularFertilizerOrder[]>([]);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [cropType, setCropType] = useState<"Maize" | "Cassava">("Maize");
+  const [weight, setWeight] = useState("");
+  const [harvestDate, setHarvestDate] = useState("");
+  const [acreage, setAcreage] = useState("");
+  const [polygonText, setPolygonText] = useState("");
+  const [bagsQuantity, setBagsQuantity] = useState("1");
+
+  const refresh = useCallback(async (current: Farmer) => {
+    try {
+      const [pricesData, batchesData, fertilizerData, orderData] = await Promise.all([
+        api<MarketPrice[]>(`/market/prices?district=${encodeURIComponent(current.district)}`),
+        api<HarvestBatch[]>(`/batches?farmerId=${encodeURIComponent(current.id)}`),
+        api<CircularFertilizerOrder[]>(`/fertilizer-orders?farmerId=${encodeURIComponent(current.id)}`),
+        api<(Order & { buyerName?: string; createdAt?: string })[]>(`/orders?farmerId=${encodeURIComponent(current.id)}`)
+      ]);
+      setPrices(pricesData);
+      setBatches(batchesData);
+      setFertOrders(fertilizerData);
+      setOrders(orderData);
+      setError("");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : API_ERROR);
+    }
+  }, []);
+
+  useEffect(() => {
+    AsyncStorage.getItem("circular-farmer-phone").then(async (phone) => {
+      if (!phone) return;
+      try {
+        const farmers = await api<Farmer[]>(`/farmers?phone=${encodeURIComponent(phone)}`);
+        if (farmers[0]) {
+          setFarmer(farmers[0]);
+          setForm(farmers[0]);
+          await refresh(farmers[0]);
+        }
+      } catch (requestError) {
+        setError(requestError instanceof Error ? requestError.message : API_ERROR);
+      }
+    }).catch((requestError) => setError(String(requestError)));
+  }, [refresh]);
+
+  const setField = <K extends keyof FarmerForm>(key: K, value: FarmerForm[K]) => setForm((current) => ({ ...current, [key]: value }));
+  const register = async () => {
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const created = await api<Farmer>("/farmers", {
+        method: "POST",
+        body: JSON.stringify({ ...form, id: `farmer_${Date.now()}`, onboardingChannel: "self-app", createdAt: new Date().toISOString() })
+      });
+      setFarmer(created);
+      await AsyncStorage.setItem("circular-farmer-phone", created.phoneNumber);
+      await refresh(created);
+      setNotice("Farmer profile created.");
+      setScreen("Home");
+    } catch (requestError) {
+      const message = requestError instanceof Error ? requestError.message : API_ERROR;
+      if (message.includes("already registered")) {
+        try {
+          const found = await api<Farmer[]>(`/farmers?phone=${encodeURIComponent(form.phoneNumber)}`);
+          if (found[0]) {
+            setFarmer(found[0]); setForm(found[0]);
+            await AsyncStorage.setItem("circular-farmer-phone", found[0].phoneNumber);
+            await refresh(found[0]);
+            setNotice("Existing farmer profile linked to this phone.");
+            setScreen("Home");
+          } else setError(message);
+        } catch { setError(message); }
+      } else setError(message);
+    } finally { setBusy(false); }
+  };
+
+  const createListing = async () => {
+    if (!farmer) return setError("Create or link your farmer profile first.");
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const coordinates = polygonText.split("\n").map((line) => line.split(",").map(Number))
+        .filter((pair) => pair.length === 2 && pair.every(Number.isFinite))
+        .map(([lat, lng]) => ({ lat, lng }));
+      if (coordinates.length < 3) throw new Error("Enter at least 3 GPS points, one lat,lng pair per line.");
+      const plot = await api<{ id: string }>("/plots", {
+        method: "POST",
+        body: JSON.stringify({
+          id: `plot_${Date.now()}`, farmerId: farmer.id, cropType, acreage: Number(acreage),
+          gpsCoordinates: coordinates, plantingDate: new Date().toISOString().slice(0, 10),
+          expectedHarvestDate: harvestDate, estimatedYieldKg: Number(weight), fertilizerApplied: false
+        })
+      });
+      await api<HarvestBatch>("/batches", {
+        method: "POST",
+        body: JSON.stringify({
+          farmerId: farmer.id, farmPlotId: plot.id, cropType, weightKg: Number(weight),
+          moistureContentPercent: 0, qualityGrade: "Local-Market",
+          status: new Date(harvestDate) > new Date() ? "Forecasted" : "Harvested"
+        })
+      });
+      await refresh(farmer);
+      setNotice("Produce listing saved and visible in the buyer marketplace.");
+      setWeight(""); setAcreage(""); setHarvestDate(""); setPolygonText("");
+      setScreen("Home");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : API_ERROR); }
+    finally { setBusy(false); }
+  };
+
+  const orderFertilizer = async () => {
+    if (!farmer) return setError("Create or link your farmer profile first.");
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await api("/fertilizer-orders", {
+        method: "POST", body: JSON.stringify({ farmerId: farmer.id, bagsQuantity: Number(bagsQuantity), seasonalWindow: "Current season" })
+      });
+      await refresh(farmer);
+      setNotice("Fertilizer request sent. An agent will confirm delivery and price.");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : API_ERROR); }
+    finally { setBusy(false); }
+  };
+
+  const title = screen === "Home" ? `Welcome${farmer ? `, ${farmer.fullName.split(" ")[0]}` : ""}` : screen;
+  return (
+    <View style={{ flex: 1, backgroundColor: "#f6f8f2", paddingTop: 38 }}>
+      <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
+        <Text style={{ color: "#1b4332", fontSize: 13, fontWeight: "900" }}>CIRCULAR AGRI-MARKET</Text>
+        <Text style={{ color: "#1b4332", fontSize: 26, fontWeight: "900", marginTop: 4 }}>{title}</Text>
+        {error ? <Text style={{ color: "#b42318", marginTop: 8 }}>{error}</Text> : null}
+        {notice ? <Text style={{ color: "#237a45", marginTop: 8 }}>{notice}</Text> : null}
+      </View>
+      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 28 }}>
+        {screen === "Home" && <>
+          <View style={[styles.card, { backgroundColor: "#1b4332" }]}>
+            <Text style={{ color: "#d8f3dc", fontSize: 14 }}>YOUR MARKETPLACE</Text>
+            <Text style={{ color: "white", fontSize: 24, fontWeight: "800", marginTop: 5 }}>{batches.length} produce listings</Text>
+            <Text style={{ color: "#d8f3dc", marginTop: 5 }}>{farmer ? `${farmer.district}, ${farmer.region}` : "Set up your farmer profile to get started."}</Text>
+          </View>
+          <Button title="＋ List produce / forecast harvest" onPress={() => setScreen("List produce")} />
+          <Button title="View my listings" secondary onPress={() => { setScreen("List produce"); }} />
+          <Button title="Check local market prices" secondary onPress={() => setScreen("Prices")} />
+          <Button title="Order circular fertilizer" secondary onPress={() => setScreen("Fertilizer")} />
+          <Button title="View orders & payout status" secondary onPress={() => setScreen("Payouts")} />
+          {!farmer && <Button title="Create farmer profile" onPress={() => setScreen("Profile")} />}
+        </>}
+        {screen === "Profile" && <>
+          <Text style={{ color: "#52665a" }}>Register with the phone number used by your field agent or USSD profile.</Text>
+          {([
+            ["fullName", "Full name"], ["phoneNumber", "Phone number (+233...)"], ["preferredLanguage", "Language (twi/ewe/ga/hausa/en)"],
+            ["region", "Region"], ["district", "District"], ["community", "Community"], ["momoNetwork", "MoMo network (MTN/Telecel/AT)"], ["momoNumber", "MoMo wallet number"]
+          ] as const).map(([key, label]) => <Field key={key} label={label} value={String(form[key])} onChangeText={(value) => setField(key, value as never)} keyboardType={key.includes("Number") ? "phone-pad" : "default"} />)}
+          <Button title={busy ? "Saving..." : farmer ? "Link / refresh profile" : "Create profile"} disabled={busy} onPress={register} />
+        </>}
+        {screen === "List produce" && <>
+          {farmer ? <>
+            <Text>Listings are published to the buyer portal after saving.</Text>
+            <View style={{ flexDirection: "row", marginTop: 12 }}>
+              {(["Maize", "Cassava"] as const).map((crop) => <Pressable key={crop} onPress={() => setCropType(crop)} style={{ backgroundColor: cropType === crop ? "#1b4332" : "#e9f5db", padding: 12, borderRadius: 8, marginRight: 8 }}><Text style={{ color: cropType === crop ? "white" : "#1b4332", fontWeight: "800" }}>{crop}</Text></Pressable>)}
+            </View>
+            <Field label="Quantity to offer / expected yield (kg)" value={weight} onChangeText={setWeight} keyboardType="numeric" />
+            <Field label="Farm size (acres)" value={acreage} onChangeText={setAcreage} keyboardType="numeric" />
+            <Field label="Expected harvest date (YYYY-MM-DD)" value={harvestDate} onChangeText={setHarvestDate} />
+            <Field label="Farm boundary GPS points (latitude,longitude per line; 3+ points)" value={polygonText} onChangeText={setPolygonText} multiline />
+            <Button title={busy ? "Publishing..." : "Publish listing"} disabled={busy || !weight || !acreage || !harvestDate} onPress={createListing} />
+          </> : <View style={styles.card}><Text>Create a farmer profile before you can publish produce.</Text><Button title="Create profile" onPress={() => setScreen("Profile")} /></View>}
+          <Text style={{ fontSize: 19, fontWeight: "800", color: "#1b4332", marginTop: 24 }}>My produce listings</Text>
+          {batches.length === 0 ? <Text style={{ color: "#52665a", marginTop: 8 }}>No listings yet. Add your first harvest above.</Text> : batches.map((batch) =>
+            <View key={batch.batchId} style={styles.card}><Text style={{ fontWeight: "800" }}>{batch.cropType} · {batch.weightKg.toLocaleString()} kg</Text><Text>{batch.status} · {batch.qualityGrade} · {batch.batchId}</Text></View>)}
+        </>}
+        {screen === "Prices" && <>
+          <Text style={{ color: "#52665a" }}>{farmer ? `Managed prices for ${farmer.district}.` : "Prices are entered by the marketplace team."}</Text>
+          {!prices.length && <View style={styles.card}><Text>No price has been published for this district yet. The marketplace team updates prices as market information is verified.</Text></View>}
+          {prices.map((price) => <View key={`${price.cropType}-${price.district}`} style={styles.card}>
+            <Text style={{ fontSize: 20, fontWeight: "800", color: "#1b4332" }}>{price.cropType} · {price.district}</Text>
+            <Text style={{ marginTop: 6 }}>Farm gate: GHS {price.farmGatePriceGHS.toFixed(2)}/kg</Text>
+            <Text>Market: GHS {price.marketPriceGHS.toFixed(2)}/kg</Text>
+            <Text style={{ color: "#66756b", fontSize: 12 }}>Updated {new Date(price.updatedAt).toLocaleString()}</Text>
+          </View>)}
+          <Button title="Refresh prices" secondary onPress={() => farmer && refresh(farmer)} />
+        </>}
+        {screen === "Fertilizer" && <>
+          <Text>Request circular organic fertilizer. Final delivery and payment are confirmed by a field agent.</Text>
+          <Field label="Number of bags" value={bagsQuantity} onChangeText={setBagsQuantity} keyboardType="numeric" />
+          <Button title={busy ? "Sending request..." : "Request discounted fertilizer"} disabled={busy} onPress={orderFertilizer} />
+          <Text style={{ fontSize: 19, fontWeight: "800", color: "#1b4332", marginTop: 22 }}>My requests</Text>
+          {fertOrders.map((order) => <View key={order.id} style={styles.card}><Text>{order.bagsQuantity} bags · {order.status} · {order.seasonalWindow}</Text></View>)}
+          {!fertOrders.length && <Text style={{ marginTop: 8 }}>No fertilizer requests yet.</Text>}
+        </>}
+        {screen === "Payouts" && <>
+          {!farmer && <Text>Create or link a farmer profile to view orders associated with your produce.</Text>}
+          {orders.map((order) => <View key={order.id} style={styles.card}>
+            <Text style={{ fontWeight: "800" }}>Buyer request · {order.totalWeightKg.toLocaleString()} kg</Text>
+            <Text>{order.batchIds.join(", ")} · GHS {order.totalAmountGHS.toFixed(2)}</Text>
+            <Text>Fulfillment: {order.fulfillmentStatus} · Payment: {order.paymentStatus}</Text>
+            <Text>Payment status is informational. MoMo payouts are not connected in this MVP.</Text>
+          </View>)}
+          {farmer && !orders.length && <Text>No buyer order or payout activity yet.</Text>}
+        </>}
+        {busy && <ActivityIndicator color="#1b4332" style={{ marginTop: 16 }} />}
+      </ScrollView>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 58, backgroundColor: "white", borderTopWidth: 1, borderColor: "#d8e2cf" }} contentContainerStyle={{ alignItems: "center", paddingHorizontal: 8 }}>
+        {(["Home", "List produce", "Prices", "Fertilizer", "Payouts", "Profile"] as Screen[]).map((item) =>
+          <Pressable key={item} onPress={() => { setScreen(item); setError(""); setNotice(""); if (farmer) refresh(farmer); }} style={{ paddingHorizontal: 11, paddingVertical: 14, borderBottomWidth: screen === item ? 3 : 0, borderColor: "#1b4332" }}>
+            <Text style={{ color: screen === item ? "#1b4332" : "#66756b", fontWeight: screen === item ? "900" : "600", fontSize: 12 }}>{item}</Text>
+          </Pressable>)}
+      </ScrollView>
+    </View>
+  );
+}
