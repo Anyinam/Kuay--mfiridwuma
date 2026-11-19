@@ -6,3 +6,5 @@ coverage/
 .env
 .env.local
 *.log
+**/google-services.json
+**/GoogleService-Info.plist

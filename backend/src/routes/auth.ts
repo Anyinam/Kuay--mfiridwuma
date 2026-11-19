@@ -68,16 +68,19 @@ authRouter.post("/register/farmer", authenticate, async (req, res) => {
     res.status(400).json({ error: "Farmer profile is incomplete.", details: parsed.error.flatten() });
     return;
   }
-  const existing = (await listRecords<Farmer>("farmers")).find((farmer) => farmer.phoneNumber === verifiedPhone && farmer.id !== req.user!.uid);
-  if (existing) {
-    res.status(409).json({ error: "This number already has a farmer record. Ask your field agent to link it." });
+  const farmers = await listRecords<Farmer>("farmers");
+  const existing = farmers.find((farmer) => farmer.phoneNumber === verifiedPhone && farmer.id !== req.user!.uid);
+  if (existing?.authUid && existing.authUid !== req.user!.uid) {
+    res.status(409).json({ error: "This phone is already linked to another farmer account." });
     return;
   }
   const firebaseUser = await auth.getUser(req.user!.uid);
   await auth.setCustomUserClaims(req.user!.uid, { ...(firebaseUser.customClaims || {}), role: "farmer", forcePasswordChange: false });
-  const old = (await listRecords<Farmer>("farmers")).find((farmer) => farmer.id === req.user!.uid);
-  const profile = old ? { ...old, ...parsed.data } : parsed.data;
-  if (old) await updateRecordBy<Farmer>("farmers", (farmer) => farmer.id === req.user!.uid, profile);
+  const old = farmers.find((farmer) => farmer.id === req.user!.uid || farmer.authUid === req.user!.uid);
+  const profile = old
+    ? { ...old, ...parsed.data, id: old.id, registeredByAgentId: old.registeredByAgentId, authUid: req.user!.uid }
+    : { ...parsed.data, authUid: req.user!.uid };
+  if (old) await updateRecordBy<Farmer>("farmers", (farmer) => farmer.id === old.id, profile);
   else await insertRecord("farmers", profile);
   res.status(old ? 200 : 201).json({ profile, refreshToken: true });
 });
@@ -131,7 +134,7 @@ authRouter.get("/agents", authenticate, allowRoles("admin"), async (_req, res) =
 });
 
 authRouter.post("/agents/:uid/disable", authenticate, allowRoles("admin"), async (req, res) => {
-  const user = await auth.getUser(req.params.uid);
+  const user = await auth.getUser(String(req.params.uid));
   if (user.customClaims?.role !== "agent") {
     res.status(404).json({ error: "Agent account not found." });
     return;

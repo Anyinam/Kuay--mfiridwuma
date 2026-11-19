@@ -1,10 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import AsyncStorage from "@react-native-async-storage/async-storage";
-import type { CircularFertilizerOrder, Farmer, HarvestBatch, MarketPrice, Order } from "@circular/shared";
+import type { CircularFertilizerOrder, Farmer, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
 import { api } from "./src/api";
+import { farmerFirebaseConfigured, observeFarmerAuth, requestPhoneCode, signOutFarmer, type PhoneChallenge } from "./src/auth";
 
-type Screen = "Home" | "List produce" | "Prices" | "Fertilizer" | "Payouts" | "Profile";
+type Screen = "Home" | "List produce" | "Prices" | "Advisories" | "Fertilizer" | "Payouts" | "Profile";
 type FarmerForm = Pick<Farmer, "fullName" | "phoneNumber" | "preferredLanguage" | "region" | "district" | "community" | "momoNetwork" | "momoNumber">;
 type TextFieldProps = { label: string; value: string; onChangeText: (value: string) => void; keyboardType?: "default" | "numeric" | "phone-pad"; multiline?: boolean };
 
@@ -27,12 +27,19 @@ function Button({ title, onPress, secondary = false, disabled = false }: { title
 
 export default function App() {
   const [screen, setScreen] = useState<Screen>("Home");
+  const [authUser, setAuthUser] = useState<{ uid: string; phoneNumber?: string | null; getIdToken: (forceRefresh?: boolean) => Promise<string>; getIdTokenResult: (forceRefresh?: boolean) => Promise<{ claims: Record<string, unknown> }> } | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [phoneInput, setPhoneInput] = useState("");
+  const [otpCode, setOtpCode] = useState("");
+  const [challenge, setChallenge] = useState<PhoneChallenge | null>(null);
+  const [roleReady, setRoleReady] = useState(false);
   const [farmer, setFarmer] = useState<Farmer | null>(null);
   const [form, setForm] = useState<FarmerForm>({
     fullName: "", phoneNumber: "", preferredLanguage: "en", region: "Volta", district: "", community: "",
     momoNetwork: "MTN", momoNumber: ""
   });
   const [prices, setPrices] = useState<MarketPrice[]>([]);
+  const [advisories, setAdvisories] = useState<WeatherAdvisory[]>([]);
   const [batches, setBatches] = useState<HarvestBatch[]>([]);
   const [orders, setOrders] = useState<(Order & { buyerName?: string; createdAt?: string })[]>([]);
   const [fertOrders, setFertOrders] = useState<CircularFertilizerOrder[]>([]);
@@ -48,13 +55,15 @@ export default function App() {
 
   const refresh = useCallback(async (current: Farmer) => {
     try {
-      const [pricesData, batchesData, fertilizerData, orderData] = await Promise.all([
+      const [pricesData, advisoriesData, batchesData, fertilizerData, orderData] = await Promise.all([
         api<MarketPrice[]>(`/market/prices?district=${encodeURIComponent(current.district)}`),
+        api<WeatherAdvisory[]>(`/advisories?district=${encodeURIComponent(current.district)}&region=${encodeURIComponent(current.region)}`),
         api<HarvestBatch[]>(`/batches?farmerId=${encodeURIComponent(current.id)}`),
         api<CircularFertilizerOrder[]>(`/fertilizer-orders?farmerId=${encodeURIComponent(current.id)}`),
         api<(Order & { buyerName?: string; createdAt?: string })[]>(`/orders?farmerId=${encodeURIComponent(current.id)}`)
       ]);
       setPrices(pricesData);
+      setAdvisories(advisoriesData);
       setBatches(batchesData);
       setFertOrders(fertilizerData);
       setOrders(orderData);
@@ -64,50 +73,68 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    AsyncStorage.getItem("circular-farmer-phone").then(async (phone) => {
-      if (!phone) return;
-      try {
-        const farmers = await api<Farmer[]>(`/farmers?phone=${encodeURIComponent(phone)}`);
-        if (farmers[0]) {
-          setFarmer(farmers[0]);
-          setForm(farmers[0]);
-          await refresh(farmers[0]);
+  useEffect(() => observeFarmerAuth((user) => {
+    setAuthUser(user);
+    setAuthReady(true);
+    setFarmer(null);
+    setRoleReady(false);
+    if (!user) return;
+    setForm((current) => ({ ...current, phoneNumber: user.phoneNumber || current.phoneNumber }));
+    void user.getIdTokenResult(true).then(async (token) => {
+      const role = token.claims.role;
+      if (role && role !== "farmer") throw new Error("This sign-in belongs to a different account type.");
+      if (role === "farmer") {
+        const farmers = await api<Farmer[]>(`/farmers?phone=${encodeURIComponent(user.phoneNumber || "")}`);
+        const profile = farmers.find((item) => item.authUid === user.uid || item.id === user.uid) || farmers[0];
+        if (profile) {
+          setFarmer(profile);
+          setForm(profile);
+          await refresh(profile);
         }
-      } catch (requestError) {
-        setError(requestError instanceof Error ? requestError.message : API_ERROR);
       }
-    }).catch((requestError) => setError(String(requestError)));
-  }, [refresh]);
+    }).catch((requestError) => setError(requestError instanceof Error ? requestError.message : API_ERROR))
+      .finally(() => setRoleReady(true));
+  }), [refresh]);
+
+  const sendOtp = async () => {
+    setBusy(true); setError(""); setNotice("");
+    try {
+      const normalized = phoneInput.trim();
+      if (!/^\+[1-9]\d{7,14}$/.test(normalized)) throw new Error("Enter your number in international format, for example +233501234567.");
+      setChallenge(await requestPhoneCode(normalized));
+      setPhoneInput(normalized);
+      setNotice(`Verification code sent to ${normalized}.`);
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not send verification code."); }
+    finally { setBusy(false); }
+  };
+
+  const verifyOtp = async () => {
+    if (!challenge) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await challenge.confirm(otpCode.trim());
+      setChallenge(null);
+      setOtpCode("");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "The verification code was not accepted."); }
+    finally { setBusy(false); }
+  };
 
   const setField = <K extends keyof FarmerForm>(key: K, value: FarmerForm[K]) => setForm((current) => ({ ...current, [key]: value }));
   const register = async () => {
     setBusy(true); setError(""); setNotice("");
     try {
-      const created = await api<Farmer>("/farmers", {
+      const result = await api<{ profile: Farmer; refreshToken: boolean }>("/auth/register/farmer", {
         method: "POST",
-        body: JSON.stringify({ ...form, id: `farmer_${Date.now()}`, onboardingChannel: "self-app", createdAt: new Date().toISOString() })
+        body: JSON.stringify({ ...form, phoneNumber: authUser?.phoneNumber, preferredLanguage: form.preferredLanguage })
       });
+      const created = result.profile;
+      await authUser?.getIdToken(true);
       setFarmer(created);
-      await AsyncStorage.setItem("circular-farmer-phone", created.phoneNumber);
       await refresh(created);
       setNotice("Farmer profile created.");
       setScreen("Home");
-    } catch (requestError) {
-      const message = requestError instanceof Error ? requestError.message : API_ERROR;
-      if (message.includes("already registered")) {
-        try {
-          const found = await api<Farmer[]>(`/farmers?phone=${encodeURIComponent(form.phoneNumber)}`);
-          if (found[0]) {
-            setFarmer(found[0]); setForm(found[0]);
-            await AsyncStorage.setItem("circular-farmer-phone", found[0].phoneNumber);
-            await refresh(found[0]);
-            setNotice("Existing farmer profile linked to this phone.");
-            setScreen("Home");
-          } else setError(message);
-        } catch { setError(message); }
-      } else setError(message);
-    } finally { setBusy(false); }
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : API_ERROR); }
+    finally { setBusy(false); }
   };
 
   const createListing = async () => {
@@ -156,13 +183,47 @@ export default function App() {
   };
 
   const title = screen === "Home" ? `Welcome${farmer ? `, ${farmer.fullName.split(" ")[0]}` : ""}` : screen;
+  if (!authReady) return <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#f6f8f2" }}><ActivityIndicator color="#1b4332" /></View>;
+  if (!authUser) return <View style={{ flex: 1, backgroundColor: "#f6f8f2", justifyContent: "center", padding: 22 }}>
+    <Text style={{ color: "#1b4332", fontSize: 13, fontWeight: "900" }}>CIRCULAR AGRI-MARKET</Text>
+    <Text style={{ color: "#1b4332", fontSize: 30, fontWeight: "900", marginTop: 8 }}>Farmer sign in</Text>
+    <Text style={{ color: "#52665a", marginTop: 8 }}>Use your verified mobile number to register or access your farm and market updates.</Text>
+    {!farmerFirebaseConfigured() && <Text style={{ color: "#8a4b08", marginTop: 12 }}>Sign-in setup is pending. Configure Firebase web settings using the provided `.env.example`, then rebuild.</Text>}
+    {error ? <Text style={{ color: "#b42318", marginTop: 12 }}>{error}</Text> : null}
+    {notice ? <Text style={{ color: "#237a45", marginTop: 12 }}>{notice}</Text> : null}
+    {!challenge ? <>
+      <Field label="Phone number (international format, e.g. +233501234567)" value={phoneInput} onChangeText={setPhoneInput} keyboardType="phone-pad" />
+      <View nativeID="farmer-recaptcha" />
+      <Button title={busy ? "Sending code..." : "Send verification code"} disabled={busy || !farmerFirebaseConfigured()} onPress={sendOtp} />
+    </> : <>
+      <Field label={`Verification code sent to ${phoneInput}`} value={otpCode} onChangeText={setOtpCode} keyboardType="numeric" />
+      <Button title={busy ? "Verifying..." : "Verify phone and continue"} disabled={busy || otpCode.length < 4} onPress={verifyOtp} />
+      <Button title="Use a different phone number" secondary onPress={() => { setChallenge(null); setOtpCode(""); }} />
+    </>}
+    <Text style={{ color: "#64746a", fontSize: 12, marginTop: 20 }}>Your number is used to link your farmer profile with field-agent and USSD records.</Text>
+  </View>;
+  if (!roleReady) return <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#f6f8f2" }}><ActivityIndicator color="#1b4332" /><Text style={{ marginTop: 10 }}>Loading your farm profile…</Text></View>;
+  if (!farmer) return <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 22, backgroundColor: "#f6f8f2" }}>
+    <Text style={{ color: "#1b4332", fontSize: 13, fontWeight: "900" }}>FARMER PROFILE</Text>
+    <Text style={{ color: "#1b4332", fontSize: 27, fontWeight: "900", marginTop: 8 }}>Set up your farm account</Text>
+    <Text style={{ color: "#52665a", marginTop: 6 }}>Verified phone: {authUser.phoneNumber}</Text>
+    {error ? <Text style={{ color: "#b42318", marginTop: 10 }}>{error}</Text> : null}
+    {([
+      ["fullName", "Full name"], ["preferredLanguage", "Language (twi/ewe/ga/hausa/en)"], ["region", "Region"],
+      ["district", "District"], ["community", "Community"], ["momoNetwork", "MoMo network (MTN/Telecel/AT)"], ["momoNumber", "MoMo wallet number"]
+    ] as const).map(([key, label]) => <Field key={key} label={label} value={String(form[key])} onChangeText={(value) => setField(key, value as never)} keyboardType={key === "momoNumber" ? "phone-pad" : "default"} />)}
+    <Button title={busy ? "Saving profile..." : "Save farmer profile"} disabled={busy} onPress={register} />
+    <Button title="Sign out" secondary onPress={() => { void signOutFarmer(); }} />
+  </ScrollView>;
   return (
     <View style={{ flex: 1, backgroundColor: "#f6f8f2", paddingTop: 38 }}>
       <View style={{ paddingHorizontal: 16, paddingBottom: 8 }}>
         <Text style={{ color: "#1b4332", fontSize: 13, fontWeight: "900" }}>CIRCULAR AGRI-MARKET</Text>
         <Text style={{ color: "#1b4332", fontSize: 26, fontWeight: "900", marginTop: 4 }}>{title}</Text>
+        <Text style={{ color: "#64746a", marginTop: 3 }}>{farmer?.phoneNumber}</Text>
         {error ? <Text style={{ color: "#b42318", marginTop: 8 }}>{error}</Text> : null}
         {notice ? <Text style={{ color: "#237a45", marginTop: 8 }}>{notice}</Text> : null}
+        <Pressable onPress={() => { void signOutFarmer(); }} style={{ position: "absolute", right: 16, top: 8, padding: 8 }}><Text style={{ color: "#1b4332", fontWeight: "700" }}>Sign out</Text></Pressable>
       </View>
       <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 28 }}>
         {screen === "Home" && <>
@@ -174,6 +235,7 @@ export default function App() {
           <Button title="＋ List produce / forecast harvest" onPress={() => setScreen("List produce")} />
           <Button title="View my listings" secondary onPress={() => { setScreen("List produce"); }} />
           <Button title="Check local market prices" secondary onPress={() => setScreen("Prices")} />
+          <Button title="Weather & seasonal advice" secondary onPress={() => setScreen("Advisories")} />
           <Button title="Order circular fertilizer" secondary onPress={() => setScreen("Fertilizer")} />
           <Button title="View orders & payout status" secondary onPress={() => setScreen("Payouts")} />
           {!farmer && <Button title="Create farmer profile" onPress={() => setScreen("Profile")} />}
@@ -213,6 +275,17 @@ export default function App() {
           </View>)}
           <Button title="Refresh prices" secondary onPress={() => farmer && refresh(farmer)} />
         </>}
+        {screen === "Advisories" && <>
+          <Text style={{ color: "#52665a" }}>Current updates published by the Circular Market team for your region.</Text>
+          {!advisories.length && <View style={styles.card}><Text>No current advisories are published for your area.</Text></View>}
+          {advisories.map((item) => <View key={item.id} style={styles.card}>
+            <Text style={{ color: item.severity === "Warning" ? "#b42318" : "#1b4332", fontSize: 18, fontWeight: "900" }}>{item.title}</Text>
+            <Text style={{ marginTop: 4 }}>{item.region}{item.district ? ` · ${item.district}` : ""} · {item.language} · {item.severity}</Text>
+            <Text style={{ marginTop: 8 }}>{item.message}</Text>
+            <Text style={{ color: "#66756b", fontSize: 12, marginTop: 5 }}>Valid until {new Date(item.validUntil).toLocaleDateString()}</Text>
+          </View>)}
+          <Button title="Refresh advisories" secondary onPress={() => farmer && refresh(farmer)} />
+        </>}
         {screen === "Fertilizer" && <>
           <Text>Request circular organic fertilizer. Final delivery and payment are confirmed by a field agent.</Text>
           <Field label="Number of bags" value={bagsQuantity} onChangeText={setBagsQuantity} keyboardType="numeric" />
@@ -234,7 +307,7 @@ export default function App() {
         {busy && <ActivityIndicator color="#1b4332" style={{ marginTop: 16 }} />}
       </ScrollView>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 58, backgroundColor: "white", borderTopWidth: 1, borderColor: "#d8e2cf" }} contentContainerStyle={{ alignItems: "center", paddingHorizontal: 8 }}>
-        {(["Home", "List produce", "Prices", "Fertilizer", "Payouts", "Profile"] as Screen[]).map((item) =>
+        {(["Home", "List produce", "Prices", "Advisories", "Fertilizer", "Payouts", "Profile"] as Screen[]).map((item) =>
           <Pressable key={item} onPress={() => { setScreen(item); setError(""); setNotice(""); if (farmer) refresh(farmer); }} style={{ paddingHorizontal: 11, paddingVertical: 14, borderBottomWidth: screen === item ? 3 : 0, borderColor: "#1b4332" }}>
             <Text style={{ color: screen === item ? "#1b4332" : "#66756b", fontWeight: screen === item ? "900" : "600", fontSize: 12 }}>{item}</Text>
           </Pressable>)}

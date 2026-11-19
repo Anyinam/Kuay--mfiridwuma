@@ -2,6 +2,7 @@
   "expo": {
     "name": "Circular Agent",
     "slug": "circular-agent",
-    "orientation": "portrait"
+    "orientation": "portrait",
+    "plugins": ["@react-native-firebase/app"]
   }
 }

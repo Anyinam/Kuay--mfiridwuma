@@ -19,6 +19,7 @@ export interface Farmer {
   momoNumber: string;
   onboardingChannel: "self-app" | "field-agent" | "ussd";
   registeredByAgentId?: string;
+  authUid?: string;
   createdAt: string;
 }
 

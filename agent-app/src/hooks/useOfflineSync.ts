@@ -1,6 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import NetInfo from "@react-native-community/netinfo";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { getAgentToken } from "../auth";
 
 const QUEUE_KEY = "circular-offline-sync-queue";
 const API_BASE = process.env.EXPO_PUBLIC_API_BASE_URL || "http://localhost:4000";
@@ -57,9 +58,11 @@ export function useOfflineSync() {
       const remaining = [...pending];
       while (remaining.length) {
         const mutation = remaining[0];
+        const token = await getAgentToken();
+        if (!token) throw new Error("Sign in as an agent to sync queued records. Your records are still saved on this device.");
         const response = await fetch(`${API_BASE}/api${mutation.path}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
           body: JSON.stringify(mutation.body)
         });
         if (!response.ok) {

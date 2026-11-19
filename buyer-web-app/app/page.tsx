@@ -1,229 +1,429 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
-import type { Farmer, FarmPlot, HarvestBatch, MarketPrice, Order } from "@circular/shared";
+import type { User } from "firebase/auth";
+import type { Farmer, FarmPlot, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
 import { api } from "../lib/api";
+import { firebaseConfigured, getFirebaseAuth } from "../lib/firebase";
 
-type PublicFarmer = Omit<Farmer, "phoneNumber" | "momoNumber">;
+type PublicFarmer = Omit<Farmer, "phoneNumber" | "momoNumber" | "authUid" | "registeredByAgentId">;
 type Listing = HarvestBatch & { farmer?: PublicFarmer; plot?: FarmPlot; price?: MarketPrice };
-type View = "Marketplace" | "Orders" | "Operations" | "Manage prices";
+type View = "Marketplace" | "Orders" | "Operations" | "Prices" | "Advisories" | "Agents";
+type AuthMode = "login" | "register";
+
+const fieldClass = "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-slate-900 focus:border-green-700 focus:outline-none focus:ring-2 focus:ring-green-100";
 
 export default function Page() {
+  const [user, setUser] = useState<User | null>(null);
+  const [role, setRole] = useState<string | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [view, setView] = useState<View>("Marketplace");
+  const [authMode, setAuthMode] = useState<AuthMode>("login");
+  const [form, setForm] = useState({ email: "", password: "", confirmPassword: "", displayName: "", bootstrapToken: "" });
+  const [prices, setPrices] = useState<MarketPrice[]>([]);
+  const [advisories, setAdvisories] = useState<WeatherAdvisory[]>([]);
   const [batches, setBatches] = useState<HarvestBatch[]>([]);
   const [farmers, setFarmers] = useState<PublicFarmer[]>([]);
   const [plots, setPlots] = useState<FarmPlot[]>([]);
-  const [prices, setPrices] = useState<MarketPrice[]>([]);
   const [orders, setOrders] = useState<(Order & { buyerName?: string; createdAt?: string })[]>([]);
-  const [crop, setCrop] = useState("All crops");
-  const [district, setDistrict] = useState("");
+  const [agents, setAgents] = useState<{ uid: string; email?: string; displayName?: string; disabled: boolean; createdAt?: string }[]>([]);
+  const [createdAgent, setCreatedAgent] = useState<{ email: string; temporaryPassword: string } | null>(null);
   const [selected, setSelected] = useState<Listing | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const [buyerName, setBuyerName] = useState("");
-  const [adminToken, setAdminToken] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [authBusy, setAuthBusy] = useState(false);
   const [priceForm, setPriceForm] = useState({ cropType: "Maize", district: "", farmGatePriceGHS: "", marketPriceGHS: "" });
+  const [advisoryForm, setAdvisoryForm] = useState({
+    region: "Volta", district: "", language: "en", title: "", message: "", severity: "Info",
+    validFrom: new Date().toISOString().slice(0, 10), validUntil: "", published: true
+  });
+  const [agentForm, setAgentForm] = useState({ displayName: "", email: "" });
+  const [buyerProfileForm, setBuyerProfileForm] = useState({ displayName: "" });
 
-  const load = useCallback(async (allOrders = false) => {
-    setLoading(true);
+  const reloadPublic = useCallback(async () => {
     try {
-      const [batchRows, farmerRows, plotRows, priceRows, orderRows] = await Promise.all([
-        api<HarvestBatch[]>("/batches"),
-        api<PublicFarmer[]>("/farmers?public=true"),
-        api<FarmPlot[]>("/plots"),
+      const [priceRows, advisoryRows] = await Promise.all([
         api<MarketPrice[]>("/market/prices"),
-        api<(Order & { buyerName?: string; createdAt?: string })[]>(
-          allOrders ? "/orders?all=true" : `/orders?buyerId=${encodeURIComponent(localStorage.getItem("circular-buyer-id") || "")}`,
-          allOrders ? { headers: { Authorization: `Bearer ${localStorage.getItem("circular-price-admin-token") || ""}` } } : undefined
-        )
+        api<WeatherAdvisory[]>("/advisories")
       ]);
-      setBatches(batchRows); setFarmers(farmerRows); setPlots(plotRows); setPrices(priceRows); setOrders(orderRows); setError("");
+      setPrices(priceRows);
+      setAdvisories(advisoryRows);
     } catch (requestError) {
-      setError(requestError instanceof Error ? requestError.message : "Could not load marketplace.");
-    } finally { setLoading(false); }
+      setError(requestError instanceof Error ? requestError.message : "Could not load market updates.");
+    }
   }, []);
 
+  const loadWorkspace = useCallback(async (currentRole: string, requestedView: View = view) => {
+    setLoading(true);
+    setError("");
+    try {
+      const [priceRows, advisoryRows] = await Promise.all([
+        api<MarketPrice[]>("/market/prices"),
+        api<WeatherAdvisory[]>("/advisories")
+      ]);
+      setPrices(priceRows);
+      setAdvisories(advisoryRows);
+      if (currentRole === "buyer" && (requestedView === "Marketplace" || requestedView === "Orders")) {
+        const [batchRows, farmerRows, plotRows, orderRows] = await Promise.all([
+          api<HarvestBatch[]>("/batches"),
+          api<PublicFarmer[]>("/farmers?public=true"),
+          api<FarmPlot[]>("/plots"),
+          api<(Order & { buyerName?: string; createdAt?: string })[]>("/orders")
+        ]);
+        setBatches(batchRows);
+        setFarmers(farmerRows);
+        setPlots(plotRows);
+        setOrders(orderRows);
+      }
+      if (currentRole === "admin") {
+        if (requestedView === "Operations") setOrders(await api("/orders?all=true"));
+        if (requestedView === "Agents") setAgents(await api("/auth/agents"));
+      }
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not load workspace data.");
+    } finally { setLoading(false); }
+  }, [view]);
+
   useEffect(() => {
-    setBuyerName(localStorage.getItem("circular-buyer-name") || "");
-    setAdminToken(localStorage.getItem("circular-price-admin-token") || "");
-    void load();
-  }, [load]);
+    void reloadPublic();
+    if (!firebaseConfigured()) {
+      setAuthReady(true);
+      return;
+    }
+    let unsubscribe: (() => void) | undefined;
+    try {
+      unsubscribe = getFirebaseAuth().onAuthStateChanged(async (nextUser) => {
+        setUser(nextUser);
+        setRole(null);
+        if (!nextUser) {
+          setAuthReady(true);
+          return;
+        }
+        try {
+          const result = await nextUser.getIdTokenResult(true);
+          const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
+          setRole(currentRole);
+          if (currentRole === "buyer" || currentRole === "admin") {
+            await loadWorkspace(currentRole);
+          }
+        } catch (authError) {
+          setError(authError instanceof Error ? authError.message : "Could not read account permissions.");
+        } finally { setAuthReady(true); }
+      });
+    } catch (authError) {
+      setError(authError instanceof Error ? authError.message : "Firebase sign-in is unavailable.");
+      setAuthReady(true);
+    }
+    return () => unsubscribe?.();
+  }, [loadWorkspace, reloadPublic]);
 
   const listings = useMemo(() => batches
     .filter((batch) => batch.status === "Forecasted" || batch.status === "Harvested")
     .map((batch) => {
       const farmer = farmers.find((item) => item.id === batch.farmerId);
-      return {
-        ...batch,
-        farmer,
-        plot: plots.find((plot) => plot.id === batch.farmPlotId),
-        price: prices.find((price) => price.cropType === batch.cropType && price.district === farmer?.district)
-      };
-    })
-    .filter((item) => crop === "All crops" || item.cropType === crop)
-    .filter((item) => !district || item.farmer?.district.toLowerCase().includes(district.toLowerCase())), [batches, farmers, plots, prices, crop, district]);
+      return { ...batch, farmer, plot: plots.find((plot) => plot.id === batch.farmPlotId), price: prices.find((price) => price.cropType === batch.cropType && price.district === farmer?.district) };
+    }), [batches, farmers, plots, prices]);
 
-  const createOrder = async (item: Listing) => {
+  async function submitAuth(event: React.FormEvent) {
+    event.preventDefault();
+    setError(""); setNotice(""); setAuthBusy(true);
+    try {
+      const { createUserWithEmailAndPassword, sendEmailVerification, signInWithEmailAndPassword } = await import("firebase/auth");
+      const auth = getFirebaseAuth();
+      if (authMode === "register") {
+        if (form.password.length < 10) throw new Error("Use a password with at least 10 characters.");
+        if (form.password !== form.confirmPassword) throw new Error("The passwords do not match.");
+        const credential = await createUserWithEmailAndPassword(auth, form.email.trim(), form.password);
+        if (form.displayName.trim()) await (await import("firebase/auth")).updateProfile(credential.user, { displayName: form.displayName.trim() });
+        await sendEmailVerification(credential.user);
+        setUser(credential.user);
+        setNotice("Account created. Verify your email using the link we sent, then return and sign in.");
+      } else {
+        const credential = await signInWithEmailAndPassword(auth, form.email.trim(), form.password);
+        if (!credential.user.emailVerified) {
+          await sendEmailVerification(credential.user);
+          setNotice("Please verify your email. We sent a fresh verification link.");
+          return;
+        }
+        const result = await credential.user.getIdTokenResult(true);
+        const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
+        setRole(currentRole);
+        if (currentRole) await loadWorkspace(currentRole);
+        else setNotice("Signed in. Complete your buyer profile or use authorized administrator setup.");
+      }
+    } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not authenticate."); }
+    finally { setAuthBusy(false); }
+  }
+
+  async function refreshVerifiedEmail() {
+    if (!user) return;
+    setError(""); setNotice("");
+    try {
+      await user.reload();
+      const refreshed = getFirebaseAuth().currentUser;
+      if (!refreshed?.emailVerified) throw new Error("Email is not verified yet. Open the link in your inbox and retry.");
+      const result = await refreshed.getIdTokenResult(true);
+      const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
+      setUser(refreshed); setRole(currentRole);
+      if (currentRole) await loadWorkspace(currentRole);
+      else setNotice("Email verified. You can now finish buyer registration.");
+    } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not verify email."); }
+  }
+
+  async function finishBuyerRegistration(event: React.FormEvent) {
+    event.preventDefault();
+    setError(""); setNotice(""); setAuthBusy(true);
+    try {
+      await api("/auth/register/buyer", { method: "POST", body: JSON.stringify({ displayName: form.displayName }) });
+      const currentUser = getFirebaseAuth().currentUser!;
+      await currentUser.getIdToken(true);
+      const token = await currentUser.getIdTokenResult(true);
+      setRole(String(token.claims.role));
+      setBuyerProfileForm({ displayName: form.displayName });
+      await loadWorkspace("buyer", "Marketplace");
+      setNotice("Buyer account ready.");
+    } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not complete buyer registration."); }
+    finally { setAuthBusy(false); }
+  }
+
+  async function bootstrapAdmin(event: React.FormEvent) {
+    event.preventDefault();
+    setError(""); setNotice(""); setAuthBusy(true);
+    try {
+      await api("/auth/bootstrap-admin", { method: "POST", headers: { "X-Bootstrap-Admin-Token": form.bootstrapToken } });
+      const currentUser = getFirebaseAuth().currentUser!;
+      await currentUser.getIdToken(true);
+      const token = await currentUser.getIdTokenResult(true);
+      setRole(String(token.claims.role));
+      setView("Operations");
+      await loadWorkspace("admin", "Operations");
+      setNotice("Administrator workspace enabled.");
+    } catch (authError) { setError(authError instanceof Error ? authError.message : "Administrator setup failed."); }
+    finally { setAuthBusy(false); }
+  }
+
+  async function signOut() {
+    await getFirebaseAuth().signOut();
+    setUser(null); setRole(null); setView("Marketplace"); setNotice(""); setError("");
+  }
+
+  function selectView(next: View, currentRole: string) {
+    setView(next);
+    void loadWorkspace(currentRole, next);
+  }
+
+  async function createOrder(item: Listing) {
     if (!item.price) {
       setError(`No verified buyer price is set for ${item.cropType} in ${item.farmer?.district || "this district"}.`);
-      setView("Manage prices");
-      setPriceForm((current) => ({ ...current, cropType: item.cropType, district: item.farmer?.district || "" }));
-      return;
-    }
-    const company = buyerName.trim();
-    if (!company) {
-      setError("Enter your buyer or company name before requesting an order.");
       return;
     }
     setError(""); setNotice("");
     try {
-      const id = localStorage.getItem("circular-buyer-id") || `buyer_${crypto.randomUUID()}`;
-      localStorage.setItem("circular-buyer-id", id);
-      localStorage.setItem("circular-buyer-name", company);
-      const order = await api<Order & { buyerName: string; createdAt: string }>("/orders", {
+      const order = await api<Order>("/orders", {
         method: "POST",
-        body: JSON.stringify({ buyerId: id, buyerName: company, batchIds: [item.batchId] })
+        body: JSON.stringify({ buyerName: user?.displayName || user?.email, batchIds: [item.batchId] })
       });
-      setNotice(`Order request ${order.id} created. Payment status is Pending; no escrow or MoMo charge has been taken.`);
-      await load();
+      setNotice(`Order request created (${order.id}). This is a request only; it does not charge or settle payment.`);
+      await loadWorkspace("buyer", "Orders");
       setView("Orders");
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not submit order."); }
-  };
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not request supply."); }
+  }
 
-  const savePrice = async (event: React.FormEvent) => {
-    event.preventDefault();
-    setError(""); setNotice("");
-    localStorage.setItem("circular-price-admin-token", adminToken);
+  async function savePrice(event: React.FormEvent) {
+    event.preventDefault(); setError(""); setNotice("");
     try {
-      await api<MarketPrice>("/market/prices", {
+      await api("/market/prices", {
         method: "PUT",
-        headers: { Authorization: `Bearer ${adminToken}` },
-        body: JSON.stringify({
-          cropType: priceForm.cropType,
-          district: priceForm.district,
-          farmGatePriceGHS: Number(priceForm.farmGatePriceGHS),
-          marketPriceGHS: Number(priceForm.marketPriceGHS)
-        })
+        body: JSON.stringify({ ...priceForm, farmGatePriceGHS: Number(priceForm.farmGatePriceGHS), marketPriceGHS: Number(priceForm.marketPriceGHS) })
       });
-      setNotice("Price published. Farmer and buyer screens now use this updated price.");
-      await load();
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not update price."); }
-  };
+      setNotice("District price published and available to signed-in buyers and farmers.");
+      await loadWorkspace("admin", "Prices");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not publish price."); }
+  }
 
-  const updateFulfillment = async (orderId: string, fulfillmentStatus: "Accepted" | "Rejected") => {
+  async function saveAdvisory(event: React.FormEvent) {
+    event.preventDefault(); setError(""); setNotice("");
+    try {
+      await api("/advisories", {
+        method: "PUT",
+        body: JSON.stringify({ ...advisoryForm, validFrom: new Date(`${advisoryForm.validFrom}T00:00:00`).toISOString(), validUntil: new Date(`${advisoryForm.validUntil}T23:59:59`).toISOString() })
+      });
+      setNotice("Advisory published to the public updates feed.");
+      await loadWorkspace("admin", "Advisories");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not publish advisory."); }
+  }
+
+  async function setOrderFulfillment(orderId: string, fulfillmentStatus: "Accepted" | "Rejected") {
     setError(""); setNotice("");
     try {
-      await api(`/orders/${encodeURIComponent(orderId)}/fulfillment`, {
-        method: "PATCH",
-        headers: { Authorization: `Bearer ${adminToken}` },
-        body: JSON.stringify({ fulfillmentStatus })
-      });
-      setNotice(`Order ${orderId} ${fulfillmentStatus.toLowerCase()}. Payment remains pending until settled outside this MVP.`);
-      await load(true);
+      await api(`/orders/${encodeURIComponent(orderId)}/fulfillment`, { method: "PATCH", body: JSON.stringify({ fulfillmentStatus }) });
+      setNotice(`Order ${fulfillmentStatus.toLowerCase()}. Payment remains pending until a provider is configured.`);
+      await loadWorkspace("admin", "Operations");
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not update order."); }
-  };
+  }
 
-  const traceBatch = selected;
-  const currentFarmer = traceBatch ? farmers.find((farmer) => farmer.id === traceBatch.farmerId) : undefined;
-  const currentPlot = traceBatch ? plots.find((plot) => plot.id === traceBatch.farmPlotId) : undefined;
+  async function createAgent(event: React.FormEvent) {
+    event.preventDefault(); setError(""); setNotice(""); setCreatedAgent(null);
+    try {
+      const result = await api<{ email: string; temporaryPassword: string }>("/auth/agents", { method: "POST", body: JSON.stringify(agentForm) });
+      setCreatedAgent(result);
+      setAgentForm({ displayName: "", email: "" });
+      setAgents(await api("/auth/agents"));
+      setNotice("Agent created. Copy the temporary password now; it is shown only once.");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not create agent."); }
+  }
+
+  async function disableAgent(uid: string) {
+    setError(""); setNotice("");
+    try {
+      await api(`/auth/agents/${encodeURIComponent(uid)}/disable`, { method: "POST" });
+      setAgents(await api("/auth/agents"));
+      setNotice("Agent access disabled.");
+    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not disable agent."); }
+  }
+
+  const chosen = selected;
+  const chosenFarmer = chosen ? farmers.find((farmer) => farmer.id === chosen.farmerId) : undefined;
+  const chosenPlot = chosen ? plots.find((plot) => plot.id === chosen.farmPlotId) : undefined;
 
   return (
-    <main className="min-h-screen bg-[#f4f7ef] p-4 text-slate-800 md:p-8">
-      <header className="mx-auto max-w-7xl">
-        <p className="text-sm font-extrabold tracking-wider text-green-800">CIRCULAR AGRI-MARKET · GHANA</p>
-        <div className="mt-2 flex flex-wrap items-end justify-between gap-4">
-          <div><h1 className="text-3xl font-black text-green-950 md:text-4xl">Buyer & supply portal</h1><p className="mt-1 text-slate-600">Live listings, orders, provenance, and market price management.</p></div>
-          <button onClick={() => void load()} className="rounded-lg border border-green-800 px-4 py-2 font-bold text-green-900">Refresh data</button>
+    <main className="min-h-screen bg-[#f7faf7] text-slate-800">
+      <header className="border-b border-emerald-100 bg-white">
+        <div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
+          <a href="#" className="flex items-center gap-3" onClick={(event) => { event.preventDefault(); if (role) selectView("Marketplace", role); else setView("Marketplace"); }}>
+            <span className="grid h-11 w-11 place-items-center rounded-xl bg-emerald-700 text-2xl text-white">⌂</span>
+            <span><strong className="block text-lg leading-tight text-emerald-950">Circular Market</strong><small className="text-slate-500">Ghana · Farm to market</small></span>
+          </a>
+          {role ? <div className="flex items-center gap-3"><span className="hidden text-sm text-slate-600 sm:inline">{user?.displayName || user?.email} · {role}</span><button onClick={() => void signOut()} className="rounded-lg border px-3 py-2 text-sm font-bold">Sign out</button></div>
+            : <div className="flex gap-2"><button onClick={() => { setAuthMode("login"); document.getElementById("account")?.scrollIntoView({ behavior: "smooth" }); }} className="rounded-lg px-4 py-2 font-bold text-emerald-900">Sign in</button><button onClick={() => { setAuthMode("register"); document.getElementById("account")?.scrollIntoView({ behavior: "smooth" }); }} className="rounded-lg bg-emerald-700 px-4 py-2 font-bold text-white">Create account</button></div>}
         </div>
-        <nav className="mt-6 flex flex-wrap gap-2">
-          {(["Marketplace", "Orders", "Operations", "Manage prices"] as View[]).map((item) => <button key={item} onClick={() => { setView(item); setError(""); setNotice(""); if (item === "Operations") void load(true); }} className={`rounded-lg px-4 py-2 font-bold ${view === item ? "bg-green-900 text-white" : "bg-white text-green-900"}`}>{item}</button>)}
-        </nav>
       </header>
-      <div className="mx-auto mt-5 max-w-7xl">
-        {error && <div role="alert" className="mb-4 rounded-lg border border-red-300 bg-red-50 p-3 text-red-800">{error}</div>}
-        {notice && <div className="mb-4 rounded-lg border border-green-300 bg-green-50 p-3 text-green-900">{notice}</div>}
-        {loading && <p className="py-6 text-slate-600">Loading marketplace data…</p>}
-        {!loading && view === "Marketplace" && <>
-          <section className="mb-5 grid gap-3 rounded-xl bg-green-950 p-5 text-white sm:grid-cols-3">
-            <div><p className="text-sm text-green-200">Active supply listings</p><p className="text-3xl font-black">{listings.length}</p></div>
-            <div><p className="text-sm text-green-200">Districts represented</p><p className="text-3xl font-black">{new Set(listings.map((item) => item.farmer?.district).filter(Boolean)).size}</p></div>
-            <div><p className="text-sm text-green-200">Market prices available</p><p className="text-3xl font-black">{prices.length}</p></div>
-          </section>
-          <section className="mb-5 flex flex-wrap gap-3 rounded-xl bg-white p-4 shadow-sm">
-            <label className="grid gap-1 text-sm font-bold">Crop
-              <select value={crop} onChange={(event) => setCrop(event.target.value)} className="min-w-40 rounded border p-2"><option>All crops</option><option>Maize</option><option>Cassava</option></select>
-            </label>
-            <label className="grid gap-1 text-sm font-bold">District
-              <input value={district} onChange={(event) => setDistrict(event.target.value)} placeholder="Filter by district" className="rounded border p-2" />
-            </label>
-            <label className="grid gap-1 text-sm font-bold">Buyer / company name
-              <input value={buyerName} onChange={(event) => setBuyerName(event.target.value)} onBlur={() => localStorage.setItem("circular-buyer-name", buyerName)} placeholder="Company name" className="rounded border p-2" />
-            </label>
-          </section>
-          <div className="overflow-x-auto rounded-xl bg-white shadow-sm">
-            <table className="w-full min-w-[850px] text-left">
-              <thead className="bg-green-100 text-sm"><tr>{["Crop / batch", "Location", "Available", "Harvest", "Grade", "Current price", "Actions"].map((head) => <th key={head} className="p-3">{head}</th>)}</tr></thead>
-              <tbody>{listings.map((item) => <tr key={item.batchId} className="border-t border-slate-100">
-                <td className="p-3"><strong>{item.cropType}</strong><p className="text-xs text-slate-500">{item.batchId}</p></td>
-                <td className="p-3">{item.farmer?.district || "Unknown"}<p className="text-xs text-slate-500">{item.farmer?.region}</p></td>
-                <td className="p-3">{item.weightKg.toLocaleString()} kg</td>
-                <td className="p-3">{item.status}<p className="text-xs text-slate-500">{item.timestamp ? new Date(item.timestamp).toLocaleDateString() : ""}</p></td>
-                <td className="p-3">{item.qualityGrade}</td>
-                <td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : <span className="text-amber-700">Price not set</span>}</td>
-                <td className="p-3"><div className="flex gap-2"><button onClick={() => setSelected(item)} className="rounded border border-green-800 px-3 py-2 text-sm font-bold text-green-900">Trace</button><button onClick={() => void createOrder(item)} className="rounded bg-green-800 px-3 py-2 text-sm font-bold text-white">Request order</button></div></td>
-              </tr>)}</tbody>
-            </table>
-            {!listings.length && <div className="p-10 text-center text-slate-600">{batches.length ? "No listings match your filters." : "No farmer listings yet. New forecasted and harvested batches will appear here."}</div>}
-          </div>
-          <p className="mt-3 text-xs text-slate-500">Order requests are recorded as Pending. Escrow, payment capture, and shipment fulfillment require configured provider and operations workflows.</p>
-        </>}
-        {!loading && (view === "Orders" || view === "Operations") && <section className="overflow-x-auto rounded-xl bg-white shadow-sm">
-          <h2 className="p-5 text-xl font-black text-green-950">{view === "Operations" ? "Operations · fulfillment requests" : "My order requests"}</h2>
-          {view === "Operations" && <p className="px-5 pb-3 text-sm text-slate-600">Staff controls use the same price-admin token. Accepting a request does not capture payment.</p>}
-          <table className="w-full min-w-[800px] text-left"><thead className="bg-green-100"><tr>{["Order", "Buyer", "Batch IDs", "Weight", "Total", "Fulfillment", "Payment", ...(view === "Operations" ? ["Action"] : [])].map((item) => <th key={item} className="p-3">{item}</th>)}</tr></thead>
-            <tbody>{orders.map((order) => <tr key={order.id} className="border-t"><td className="p-3">{order.id}</td><td className="p-3">{order.buyerName || order.buyerId}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.totalWeightKg.toLocaleString()} kg</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus}</td><td className="p-3">{order.paymentStatus}</td>{view === "Operations" && <td className="p-3">{order.fulfillmentStatus === "Requested" ? <div className="flex gap-2"><button onClick={() => void updateFulfillment(order.id, "Accepted")} className="rounded bg-green-800 px-3 py-2 text-sm font-bold text-white">Accept</button><button onClick={() => void updateFulfillment(order.id, "Rejected")} className="rounded border border-red-500 px-3 py-2 text-sm font-bold text-red-700">Reject</button></div> : "Processed"}</td>}</tr>)}</tbody>
-          </table>
-          {!orders.length && <p className="p-5 text-slate-600">{view === "Operations" && !adminToken ? "Enter the staff token under Manage prices, then reload Operations." : "No order requests yet."}</p>}
-        </section>}
-        {!loading && view === "Manage prices" && <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-          <form onSubmit={savePrice} className="rounded-xl bg-white p-5 shadow-sm">
-            <h2 className="text-xl font-black text-green-950">Publish district prices</h2>
-            <p className="mt-1 text-sm text-slate-600">Only staff with the configured price-admin token can publish prices. These become the farmer-facing and buyer-facing price source.</p>
-            <label className="mt-4 grid gap-1 text-sm font-bold">Admin token<input type="password" value={adminToken} onChange={(event) => setAdminToken(event.target.value)} className="rounded border p-2" required /></label>
-            <label className="mt-3 grid gap-1 text-sm font-bold">Crop<select value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })} className="rounded border p-2"><option>Maize</option><option>Cassava</option></select></label>
-            <label className="mt-3 grid gap-1 text-sm font-bold">District<input value={priceForm.district} onChange={(event) => setPriceForm({ ...priceForm, district: event.target.value })} className="rounded border p-2" required /></label>
-            <label className="mt-3 grid gap-1 text-sm font-bold">Farm-gate price (GHS/kg)<input type="number" step="0.01" min="0.01" value={priceForm.farmGatePriceGHS} onChange={(event) => setPriceForm({ ...priceForm, farmGatePriceGHS: event.target.value })} className="rounded border p-2" required /></label>
-            <label className="mt-3 grid gap-1 text-sm font-bold">Buyer market price (GHS/kg)<input type="number" step="0.01" min="0.01" value={priceForm.marketPriceGHS} onChange={(event) => setPriceForm({ ...priceForm, marketPriceGHS: event.target.value })} className="rounded border p-2" required /></label>
-            <button className="mt-5 rounded-lg bg-green-900 px-4 py-3 font-bold text-white">Publish / update price</button>
-          </form>
-          <section className="rounded-xl bg-white p-5 shadow-sm">
-            <h2 className="text-xl font-black text-green-950">Current published prices</h2>
-            {!prices.length && <p className="mt-4 text-slate-600">No district prices entered yet.</p>}
-            <div className="mt-3 space-y-3">{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="rounded-lg border p-3">
-              <p className="font-extrabold">{price.cropType} · {price.district}</p><p>Farm gate GHS {price.farmGatePriceGHS.toFixed(2)}/kg · Market GHS {price.marketPriceGHS.toFixed(2)}/kg</p><p className="text-xs text-slate-500">Updated {new Date(price.updatedAt).toLocaleString()}</p>
-            </article>)}</div>
-          </section>
-        </div>}
-      </div>
-      {traceBatch && <div className="fixed inset-0 z-10 grid place-items-center bg-black/50 p-4" role="dialog" aria-modal="true">
-        <section className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl bg-white p-5 shadow-2xl">
-          <div className="flex items-start justify-between"><div><p className="text-xs font-bold text-green-800">BATCH TRACEABILITY</p><h2 className="text-2xl font-black">{traceBatch.cropType} · {traceBatch.batchId}</h2></div><button onClick={() => setSelected(null)} className="rounded border px-3 py-1">Close</button></div>
-          <dl className="mt-5 grid grid-cols-2 gap-3 text-sm">
-            <dt className="font-bold">Farmer</dt><dd>{currentFarmer?.fullName || traceBatch.farmerId}</dd>
-            <dt className="font-bold">Region / district</dt><dd>{currentFarmer?.region || "—"} / {currentFarmer?.district || "—"}</dd>
-            <dt className="font-bold">Community</dt><dd>{currentFarmer?.community || "—"}</dd>
-            <dt className="font-bold">Agent verification</dt><dd>{traceBatch.verifiedByAgentId || "Not recorded"}</dd>
-            <dt className="font-bold">Weight / grade</dt><dd>{traceBatch.weightKg} kg · {traceBatch.qualityGrade}</dd>
-            <dt className="font-bold">Moisture</dt><dd>{traceBatch.moistureContentPercent}%</dd>
-            <dt className="font-bold">Harvest status</dt><dd>{traceBatch.status}</dd>
-            <dt className="font-bold">Circular fertilizer applied</dt><dd>{currentPlot?.fertilizerApplied ? "Yes" : "No / not recorded"}</dd>
-            <dt className="font-bold">Farm plot GPS</dt><dd>{currentPlot?.gpsCoordinates.map((point) => `${point.lat}, ${point.lng}`).join("; ") || "Not recorded"}</dd>
-            <dt className="font-bold">Batch logged</dt><dd>{new Date(traceBatch.timestamp).toLocaleString()}</dd>
-          </dl>
-          <p className="mt-5 rounded bg-amber-50 p-3 text-sm text-amber-900">Ordering creates a pending request only. Payment settlement and shipment status are not automated.</p>
-        </section>
+
+      {error && <div role="alert" className="mx-auto mt-4 max-w-7xl px-5"><div className="rounded-lg border border-red-200 bg-red-50 p-3 text-red-800">{error}</div></div>}
+      {notice && <div role="status" className="mx-auto mt-4 max-w-7xl px-5"><div className="rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-emerald-900">{notice}</div></div>}
+
+      {!user && <Landing prices={prices} advisories={advisories} mode={authMode} setMode={setAuthMode} form={form} setForm={setForm} submitAuth={submitAuth} busy={authBusy} configured={firebaseConfigured()} />}
+
+      {user && !user.emailVerified && role !== "farmer" && <section className="mx-auto max-w-xl px-5 py-20">
+        <div className="rounded-2xl bg-white p-8 shadow-sm"><p className="font-bold text-emerald-700">EMAIL VERIFICATION</p><h1 className="mt-2 text-3xl font-black">Verify your email</h1><p className="mt-3 text-slate-600">Open the verification link we sent to <strong>{user.email}</strong>, then continue.</p>
+          <button onClick={() => void refreshVerifiedEmail()} className="mt-6 rounded-lg bg-emerald-700 px-5 py-3 font-bold text-white">I verified my email</button>
+          <button onClick={() => void import("firebase/auth").then(({ sendEmailVerification }) => sendEmailVerification(user))} className="ml-3 mt-6 rounded-lg border px-5 py-3 font-bold">Resend email</button>
+        </div>
+      </section>}
+
+      {user && user.emailVerified && !role && <div className="mx-auto grid max-w-5xl gap-5 px-5 py-16 md:grid-cols-2">
+        <form onSubmit={finishBuyerRegistration} className="rounded-2xl bg-white p-7 shadow-sm">
+          <p className="font-bold text-emerald-700">BUYER REGISTRATION</p><h1 className="mt-2 text-2xl font-black">Set up your buyer profile</h1>
+          <label className="mt-5 block text-sm font-bold">Your name or company name<input className={fieldClass} value={form.displayName} onChange={(event) => setForm({ ...form, displayName: event.target.value })} required minLength={2} /></label>
+          <button disabled={authBusy} className="mt-5 w-full rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">{authBusy ? "Saving…" : "Continue as buyer"}</button>
+        </form>
+        <form onSubmit={bootstrapAdmin} className="rounded-2xl border border-amber-200 bg-amber-50 p-7">
+          <p className="font-bold text-amber-800">INITIAL ADMIN SETUP</p><h2 className="mt-2 text-xl font-black">Authorized staff only</h2>
+          <p className="mt-2 text-sm text-amber-950">Use the verified email and one-time bootstrap token configured by the system operator.</p>
+          <label className="mt-4 block text-sm font-bold">Bootstrap token<input type="password" className={fieldClass} value={form.bootstrapToken} onChange={(event) => setForm({ ...form, bootstrapToken: event.target.value })} required /></label>
+          <button disabled={authBusy} className="mt-4 rounded-lg border border-amber-800 px-4 py-3 font-bold text-amber-950">Set up administrator</button>
+        </form>
       </div>}
+
+      {role === "buyer" && <DashboardHeader view={view} setView={(next) => selectView(next, "buyer")} views={["Marketplace", "Orders"]} user={user} onSignOut={signOut} />}
+      {role === "admin" && <DashboardHeader view={view} setView={(next) => { setView(next); void loadWorkspace("admin", next); }} views={["Operations", "Prices", "Advisories", "Agents", "Marketplace"]} user={user} onSignOut={signOut} />}
+
+      {role && <div className="mx-auto max-w-7xl px-5 pb-12">
+        {loading && <p className="py-10 text-slate-600">Loading your workspace…</p>}
+        {!loading && view === "Marketplace" && (role === "buyer" || role === "admin") && <section className="py-6">
+          <div className="mb-6 rounded-2xl bg-emerald-950 p-7 text-white"><h1 className="text-3xl font-black">Verified Ghanaian supply</h1><p className="mt-2 text-emerald-100">Live forecasts and harvested produce backed by farm-level traceability.</p></div>
+          <div className="overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[850px] text-left"><thead className="bg-emerald-50"><tr>{["Crop / batch", "District", "Available", "Status", "Grade", "Market price", "Actions"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
+            {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{item.weightKg.toLocaleString()} kg</td><td className="p-3">{item.status}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button>{role === "buyer" && <button onClick={() => void createOrder(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button>}</td></tr>)}
+          </tbody></table>{!listings.length && <p className="p-8 text-slate-500">No live supply listings yet. New agent-verified and farmer forecasts appear here automatically.</p>}</div>
+        </section>}
+        {!loading && view === "Orders" && role === "buyer" && <section className="py-6"><h2 className="text-2xl font-black">My order requests</h2>
+          <div className="mt-4 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[750px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Batch", "Weight", "Total", "Fulfillment", "Payment"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
+            {orders.map((order) => <tr key={order.id} className="border-t"><td className="p-3">{order.id}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.totalWeightKg.toLocaleString()} kg</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus}</td><td className="p-3">{order.paymentStatus}</td></tr>)}
+          </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No order requests yet.</p>}</div></section>}
+        {!loading && view === "Operations" && role === "admin" && <section className="py-6">
+          <h2 className="text-2xl font-black">Business operations</h2><p className="mt-1 text-slate-600">Manage buyer requests, visit requests, and supply status.</p>
+          <h3 className="mt-6 text-xl font-bold">Buyer fulfillment requests</h3><div className="mt-3 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[800px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Buyer", "Batches", "Weight", "Total", "Status", "Action"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
+            {orders.map((order) => <tr className="border-t" key={order.id}><td className="p-3">{order.id}</td><td className="p-3">{order.buyerName || order.buyerId}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.totalWeightKg}kg</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus}</td><td className="p-3">{order.fulfillmentStatus === "Requested" && <><button onClick={() => void setOrderFulfillment(order.id, "Accepted")} className="rounded bg-emerald-700 px-3 py-2 font-bold text-white">Accept</button><button onClick={() => void setOrderFulfillment(order.id, "Rejected")} className="ml-2 rounded border border-red-400 px-3 py-2 font-bold text-red-700">Reject</button></>}</td></tr>)}
+          </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No buyer requests.</p>}</div>
+        </section>}
+        {!loading && view === "Prices" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
+          <form onSubmit={savePrice} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish crop prices</h2><p className="mt-2 text-sm text-slate-600">Published market prices appear to signed-in buyers and farmers and drive buyer quote calculations.</p>
+            <label className="mt-4 block text-sm font-bold">Crop<select className={fieldClass} value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })}><option>Maize</option><option>Cassava</option></select></label>
+            <label className="mt-3 block text-sm font-bold">District<input className={fieldClass} value={priceForm.district} onChange={(event) => setPriceForm({ ...priceForm, district: event.target.value })} required /></label>
+            <label className="mt-3 block text-sm font-bold">Farm-gate price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.farmGatePriceGHS} onChange={(event) => setPriceForm({ ...priceForm, farmGatePriceGHS: event.target.value })} required /></label>
+            <label className="mt-3 block text-sm font-bold">Buyer market price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.marketPriceGHS} onChange={(event) => setPriceForm({ ...priceForm, marketPriceGHS: event.target.value })} required /></label>
+            <button className="mt-5 rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">Publish price</button>
+          </form>
+          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Published price list</h2>{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="mt-3 rounded-lg border p-3"><strong>{price.cropType} · {price.district}</strong><p>Farm gate GHS {price.farmGatePriceGHS.toFixed(2)} /kg · Market GHS {price.marketPriceGHS.toFixed(2)} /kg</p><small>Updated {new Date(price.updatedAt).toLocaleString()}</small></article>)}</div>
+        </section>}
+        {!loading && view === "Advisories" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
+          <form onSubmit={saveAdvisory} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish weather / seasonal update</h2><p className="mt-2 text-sm text-slate-600">Published advisories automatically appear on the public landing page and farmer app feed.</p>
+            <label className="mt-3 block text-sm font-bold">Region<input className={fieldClass} value={advisoryForm.region} onChange={(event) => setAdvisoryForm({ ...advisoryForm, region: event.target.value })} required /></label>
+            <label className="mt-3 block text-sm font-bold">District (optional)<input className={fieldClass} value={advisoryForm.district} onChange={(event) => setAdvisoryForm({ ...advisoryForm, district: event.target.value })} /></label>
+            <label className="mt-3 block text-sm font-bold">Language<select className={fieldClass} value={advisoryForm.language} onChange={(event) => setAdvisoryForm({ ...advisoryForm, language: event.target.value })}>{["en","twi","ewe","ga","hausa"].map((lang) => <option key={lang}>{lang}</option>)}</select></label>
+            <label className="mt-3 block text-sm font-bold">Title<input className={fieldClass} value={advisoryForm.title} onChange={(event) => setAdvisoryForm({ ...advisoryForm, title: event.target.value })} required /></label>
+            <label className="mt-3 block text-sm font-bold">Message<textarea className={fieldClass} rows={4} value={advisoryForm.message} onChange={(event) => setAdvisoryForm({ ...advisoryForm, message: event.target.value })} required /></label>
+            <label className="mt-3 block text-sm font-bold">Severity<select className={fieldClass} value={advisoryForm.severity} onChange={(event) => setAdvisoryForm({ ...advisoryForm, severity: event.target.value })}>{["Info","Watch","Warning"].map((value) => <option key={value}>{value}</option>)}</select></label>
+            <div className="mt-3 grid grid-cols-2 gap-3"><label className="text-sm font-bold">Valid from<input className={fieldClass} type="date" value={advisoryForm.validFrom} onChange={(event) => setAdvisoryForm({ ...advisoryForm, validFrom: event.target.value })} required /></label><label className="text-sm font-bold">Valid until<input className={fieldClass} type="date" value={advisoryForm.validUntil} onChange={(event) => setAdvisoryForm({ ...advisoryForm, validUntil: event.target.value })} required /></label></div>
+            <button className="mt-5 rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">Publish advisory</button>
+          </form>
+          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Current advisories</h2>{advisories.map((item) => <article key={item.id} className="mt-3 rounded-lg border p-3"><strong>{item.title}</strong><p>{item.region}{item.district ? ` · ${item.district}` : ""} · {item.language} · {item.severity}</p><p>{item.message}</p><small>Until {new Date(item.validUntil).toLocaleDateString()}</small></article>)}</div>
+        </section>}
+        {!loading && view === "Agents" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
+          <form onSubmit={createAgent} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Issue field-agent account</h2><p className="mt-2 text-sm text-slate-600">Agent gets a unique email and one-time password, and must choose a new password on first login.</p>
+            <label className="mt-4 block text-sm font-bold">Agent name<input className={fieldClass} value={agentForm.displayName} onChange={(event) => setAgentForm({ ...agentForm, displayName: event.target.value })} required minLength={2} /></label>
+            <label className="mt-3 block text-sm font-bold">Agent email<input className={fieldClass} type="email" value={agentForm.email} onChange={(event) => setAgentForm({ ...agentForm, email: event.target.value })} required /></label>
+            <button className="mt-5 rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">Create agent account</button>
+            {createdAgent && <div className="mt-5 rounded-lg border border-amber-300 bg-amber-50 p-4"><strong>Copy this once and give it to the agent</strong><p>Email: {createdAgent.email}</p><p className="break-all font-mono">Temporary password: {createdAgent.temporaryPassword}</p></div>}
+          </form>
+          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Agent accounts</h2>{agents.map((agent) => <article key={agent.uid} className="mt-3 flex items-center justify-between rounded-lg border p-3"><span><strong>{agent.displayName || agent.email}</strong><small className="block text-slate-500">{agent.email} · {agent.disabled ? "Disabled" : "Active"}</small></span>{!agent.disabled && <button onClick={() => void disableAgent(agent.uid)} className="rounded border border-red-400 px-3 py-2 text-sm font-bold text-red-700">Disable</button>}</article>)}</div>
+        </section>}
+      </div>}
+
+      {chosen && <div className="fixed inset-0 z-20 grid place-items-center bg-slate-950/60 p-4" role="dialog" aria-modal="true"><section className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-6">
+        <div className="flex justify-between"><div><p className="text-xs font-black text-emerald-700">TRACEABILITY LEDGER</p><h2 className="text-2xl font-black">{chosen.cropType} · {chosen.batchId}</h2></div><button onClick={() => setSelected(null)} className="rounded-lg border px-3 py-2">Close</button></div>
+        <dl className="mt-5 grid grid-cols-2 gap-3 text-sm"><dt className="font-bold">Farmer</dt><dd>{chosenFarmer?.fullName || chosen.farmerId}</dd><dt className="font-bold">Region / district</dt><dd>{chosenFarmer?.region} / {chosenFarmer?.district}</dd><dt className="font-bold">Community</dt><dd>{chosenFarmer?.community}</dd><dt className="font-bold">Verified agent</dt><dd>{chosen.verifiedByAgentId || "Not recorded"}</dd><dt className="font-bold">Weight / grade</dt><dd>{chosen.weightKg}kg · {chosen.qualityGrade}</dd><dt className="font-bold">Moisture</dt><dd>{chosen.moistureContentPercent}%</dd><dt className="font-bold">Fertilizer applied</dt><dd>{chosenPlot?.fertilizerApplied ? "Yes" : "Not recorded"}</dd><dt className="font-bold">GPS polygon</dt><dd>{chosenPlot?.gpsCoordinates.map((point) => `${point.lat}, ${point.lng}`).join("; ") || "Not recorded"}</dd></dl>
+      </section></div>}
+      {!authReady && <div className="fixed inset-0 grid place-items-center bg-white/80"><p>Loading account…</p></div>}
     </main>
   );
+}
+
+function DashboardHeader({ view, setView, views, user, onSignOut }: { view: View; setView: (view: View) => void; views: View[]; user: User; onSignOut: () => void | Promise<void> }) {
+  return <section className="border-b bg-white"><div className="mx-auto max-w-7xl px-5 pt-4"><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-wider text-emerald-700">{user.displayName || user.email}</p><h1 className="text-2xl font-black text-emerald-950">{view === "Marketplace" ? "Buyer marketplace" : "Circular Market workspace"}</h1></div><button onClick={() => void onSignOut()} className="rounded-lg border px-4 py-2 text-sm font-bold">Sign out</button></div>
+    <nav className="mt-4 flex gap-2 overflow-x-auto pb-2">{views.map((item) => <button key={item} onClick={() => setView(item)} className={`shrink-0 rounded-lg px-4 py-2 text-sm font-bold ${view === item ? "bg-emerald-800 text-white" : "bg-emerald-50 text-emerald-950"}`}>{item}</button>)}</nav></div></section>;
+}
+
+function Landing({ prices, advisories, mode, setMode, form, setForm, submitAuth, busy, configured }: {
+  prices: MarketPrice[]; advisories: WeatherAdvisory[]; mode: AuthMode; setMode: (mode: AuthMode) => void;
+  form: { email: string; password: string; confirmPassword: string; displayName: string; bootstrapToken: string };
+  setForm: (form: { email: string; password: string; confirmPassword: string; displayName: string; bootstrapToken: string }) => void;
+  submitAuth: (event: React.FormEvent) => void; busy: boolean; configured: boolean;
+}) {
+  return <>
+    <section className="bg-gradient-to-br from-emerald-950 via-emerald-900 to-green-800 text-white"><div className="mx-auto grid max-w-7xl gap-10 px-5 py-16 md:grid-cols-[1.1fr_.9fr] md:items-center md:py-24">
+      <div><p className="font-bold tracking-[.2em] text-emerald-200">GHANA'S FARM-TO-MARKET NETWORK</p><h1 className="mt-4 max-w-2xl text-4xl font-black leading-tight md:text-6xl">Better markets for farmers. Reliable supply for business.</h1><p className="mt-5 max-w-xl text-lg leading-relaxed text-emerald-100">Connect smallholder farms with buyers through transparent prices, verified harvests and traceable local supply.</p><div className="mt-8 flex flex-wrap gap-3"><a href="#account" onClick={() => setMode("register")} className="rounded-lg bg-white px-5 py-3 font-extrabold text-emerald-950">Create a buyer account</a><a href="#market-updates" className="rounded-lg border border-emerald-200 px-5 py-3 font-bold text-white">View market updates</a></div>
+        <div className="mt-10 grid max-w-lg grid-cols-3 gap-3 text-center"><div><strong className="block text-2xl">Ghana</strong><small className="text-emerald-200">local supply</small></div><div><strong className="block text-2xl">Maize</strong><small className="text-emerald-200">tracked crops</small></div><div><strong className="block text-2xl">Cassava</strong><small className="text-emerald-200">tracked crops</small></div></div>
+      </div><div className="rounded-2xl border border-white/15 bg-white/10 p-6 backdrop-blur"><p className="text-sm font-bold text-emerald-200">A CONNECTED AGRI-MARKET</p><div className="mt-4 space-y-3">{[["01","Discover transparent district prices"],["02","Request forecast or harvested produce"],["03","Verify farm-to-batch traceability"],["04","Coordinate fulfilment with the market team"]].map(([no,text]) => <div key={no} className="flex items-center gap-4 rounded-xl bg-black/10 p-4"><strong className="text-2xl text-emerald-200">{no}</strong><span className="font-semibold">{text}</span></div>)}</div></div>
+    </div></section>
+    <section className="mx-auto grid max-w-7xl gap-8 px-5 py-14 md:grid-cols-[1fr_420px]">
+      <div><p className="text-sm font-black text-emerald-700">HOW IT WORKS</p><h2 className="mt-2 text-3xl font-black text-emerald-950">One market. Every participant.</h2><div className="mt-6 grid gap-4 sm:grid-cols-3">{[["Farmers","List harvests, track buyer interest and check verified local prices."],["Buyers","Find supply by crop and district, then request a traceable order."],["Field agents","Support onboarding, farm records, grading and offline field work."]].map(([title,desc])=><article key={title} className="rounded-xl border bg-white p-5"><h3 className="font-black text-emerald-950">{title}</h3><p className="mt-2 text-sm leading-relaxed text-slate-600">{desc}</p></article>)}</div>
+        <div id="market-updates" className="mt-12 scroll-mt-6"><h2 className="text-2xl font-black text-emerald-950">Market prices</h2><p className="mt-1 text-sm text-slate-600">Prices are published by the Circular Market team and update across participant apps.</p><div className="mt-4 grid gap-3 sm:grid-cols-2">{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="rounded-xl bg-white p-4 shadow-sm"><strong>{price.cropType} · {price.district}</strong><p className="mt-1">Farm gate GHS {price.farmGatePriceGHS.toFixed(2)}/kg · Market GHS {price.marketPriceGHS.toFixed(2)}/kg</p><small className="text-slate-500">Updated {new Date(price.updatedAt).toLocaleDateString()}</small></article>)}</div>{!prices.length&&<p className="mt-3 text-slate-500">District prices will appear here when the operations team publishes them.</p>}</div>
+        <div className="mt-10"><h2 className="text-2xl font-black text-emerald-950">Weather & seasonal updates</h2><div className="mt-4 space-y-3">{advisories.map((item)=><article key={item.id} className="rounded-xl border bg-white p-4"><div className="flex justify-between gap-2"><strong>{item.title}</strong><span className="text-xs font-bold text-emerald-800">{item.region} · {item.language}</span></div><p className="mt-2 text-slate-700">{item.message}</p></article>)}</div>{!advisories.length&&<p className="mt-3 text-slate-500">No current public advisories.</p>}</div>
+      </div>
+      <div id="account" className="scroll-mt-6"><form onSubmit={submitAuth} className="sticky top-6 rounded-2xl bg-white p-6 shadow-lg shadow-emerald-950/5">
+        <p className="text-sm font-black text-emerald-700">{mode === "register" ? "JOIN THE MARKET" : "BUYER ACCESS"}</p><h2 className="mt-2 text-2xl font-black text-emerald-950">{mode === "register" ? "Create your account" : "Sign in to your account"}</h2>
+        {!configured&&<p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Sign-in setup is pending. Configure Firebase web settings using the provided `.env.example` before account registration.</p>}
+        {mode === "register"&&<label className="mt-4 block text-sm font-bold">Name / company<input className={fieldClass} value={form.displayName} onChange={(event)=>setForm({...form,displayName:event.target.value})} required minLength={2}/></label>}
+        <label className="mt-4 block text-sm font-bold">Email<input className={fieldClass} type="email" autoComplete="email" value={form.email} onChange={(event)=>setForm({...form,email:event.target.value})} required/></label>
+        <label className="mt-3 block text-sm font-bold">Password<input className={fieldClass} type="password" autoComplete={mode==="register"?"new-password":"current-password"} value={form.password} onChange={(event)=>setForm({...form,password:event.target.value})} required minLength={mode==="register"?10:1}/></label>
+        {mode==="register"&&<label className="mt-3 block text-sm font-bold">Confirm password<input className={fieldClass} type="password" autoComplete="new-password" value={form.confirmPassword} onChange={(event)=>setForm({...form,confirmPassword:event.target.value})} required minLength={10}/></label>}
+        <button disabled={busy||!configured} className="mt-5 w-full rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white disabled:opacity-50">{busy?"Please wait…":mode==="register"?"Create account":"Sign in"}</button>
+        <p className="mt-4 text-center text-sm text-slate-600">{mode==="register"?"Already registered?":"New to the marketplace?"} <button type="button" onClick={()=>setMode(mode==="register"?"login":"register")} className="font-extrabold text-emerald-800">{mode==="register"?"Sign in":"Create an account"}</button></p>
+        <p className="mt-4 border-t pt-4 text-xs leading-relaxed text-slate-500">Buyer access is verified by email. Field-agent accounts are issued by authorized market staff; farmer phone sign-in is available in the Farmer app.</p>
+      </form></div>
+    </section>
+    <footer className="border-t bg-white"><div className="mx-auto flex max-w-7xl flex-wrap justify-between gap-3 px-5 py-6 text-sm text-slate-500"><span>© Circular Agri-Market · Ghana</span><span>Transparent pricing · Verified supply · Traceability</span></div></footer>
+  </>;
 }

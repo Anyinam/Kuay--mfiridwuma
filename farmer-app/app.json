@@ -2,6 +2,7 @@
   "expo": {
     "name": "Circular Farmer",
     "slug": "circular-farmer",
-    "orientation": "portrait"
+    "orientation": "portrait",
+    "plugins": ["@react-native-firebase/app"]
   }
 }

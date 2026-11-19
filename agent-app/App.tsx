@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import type { Farmer, FarmPlot, HarvestBatch } from "@circular/shared";
 import { api, ApiError } from "./src/api";
+import { agentFirebaseConfigured, observeAgentAuth, signInAgent, signOutAgent, updateAgentPassword, type AgentUser } from "./src/auth";
 import { useOfflineSync } from "./src/hooks/useOfflineSync";
 
 type Screen = "Farmers" | "Farm plots" | "Harvest grading";
@@ -21,6 +22,11 @@ function Option<T extends string>({ value, options, onChange }: { value: T; opti
 
 export default function App() {
   const { queue, queued, online, syncing, syncError, enqueue, sync } = useOfflineSync();
+  const [activeUser, setActiveUser] = useState<AgentUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [passwordChangeRequired, setPasswordChangeRequired] = useState(false);
+  const [loginForm, setLoginForm] = useState({ email: "", password: "", newPassword: "", confirmPassword: "" });
+  const [authError, setAuthError] = useState("");
   const [screen, setScreen] = useState<Screen>("Farmers");
   const [farmers, setFarmers] = useState<Farmer[]>([]);
   const [plots, setPlots] = useState<FarmPlot[]>([]);
@@ -35,7 +41,7 @@ export default function App() {
   const [batchForm, setBatchForm] = useState({ cropType: "Maize", weightKg: "", moistureContentPercent: "0", qualityGrade: "Local-Market" });
 
   const loadData = useCallback(async () => {
-    if (!online) return;
+    if (!online || !activeUser) return;
     try {
       const [farmerRows, plotRows, batchRows] = await Promise.all([
         api<Farmer[]>("/farmers"), api<FarmPlot[]>("/plots"), api<HarvestBatch[]>("/batches")
@@ -47,9 +53,29 @@ export default function App() {
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not load field records.");
     }
-  }, [online, queue]);
+  }, [activeUser, online, queue]);
 
+  useEffect(() => observeAgentAuth((user) => {
+    setActiveUser(user);
+    setAuthReady(true);
+    if (!user) {
+      setPasswordChangeRequired(false);
+      return;
+    }
+    void user.getIdTokenResult(true).then((token) => {
+      if (token.claims.role !== "agent" && token.claims.role !== "admin") {
+        throw new Error("This account does not have field-agent access. Contact your administrator.");
+      }
+      setPasswordChangeRequired(token.claims.forcePasswordChange === true);
+    }).catch(async (authIssue: unknown) => {
+      setAuthError(authIssue instanceof Error ? authIssue.message : "Could not verify agent permissions.");
+      await signOutAgent();
+    });
+  }), []);
   useEffect(() => { void loadData(); }, [loadData]);
+  useEffect(() => {
+    if (activeUser && online && queued > 0) void sync();
+  }, [activeUser, online, queued, sync]);
   useEffect(() => {
     const queuedFarmers = queue.filter((item) => item.path === "/farmers").map((item) => item.body as Farmer);
     const queuedPlots = queue.filter((item) => item.path === "/plots").map((item) => item.body as FarmPlot);
@@ -116,6 +142,64 @@ export default function App() {
     await submit("/batches", batch, () => setBatches((current) => [batch, ...current]));
   };
 
+  const signIn = async () => {
+    setBusy(true); setAuthError("");
+    try {
+      const signedIn = await signInAgent(loginForm.email, loginForm.password);
+      const token = await signedIn.getIdTokenResult(true);
+      if (token.claims.role !== "agent") {
+        await signOutAgent();
+        throw new Error("This account is not an active field-agent account. Contact an administrator.");
+      }
+      setActiveUser(signedIn);
+      setPasswordChangeRequired(token.claims.forcePasswordChange === true);
+    } catch (authIssue) {
+      setAuthError(authIssue instanceof Error ? authIssue.message : "Could not sign in.");
+    } finally { setBusy(false); }
+  };
+
+  const changeTemporaryPassword = async () => {
+    setAuthError("");
+    if (loginForm.newPassword.length < 10 || loginForm.newPassword !== loginForm.confirmPassword) {
+      setAuthError("Choose a password with at least 10 characters and enter it the same way twice.");
+      return;
+    }
+    if (!activeUser) return;
+    setBusy(true);
+    try {
+      await updateAgentPassword(activeUser, loginForm.newPassword);
+      await api("/auth/password-change-complete", { method: "POST" });
+      await activeUser.getIdToken(true);
+      setPasswordChangeRequired(false);
+      setLoginForm({ email: activeUser.email || "", password: "", newPassword: "", confirmPassword: "" });
+      setNotice("Password updated. Your account is ready.");
+    } catch (authIssue) {
+      setAuthError(authIssue instanceof Error ? authIssue.message : "Could not update temporary password.");
+    } finally { setBusy(false); }
+  };
+
+  if (!authReady) return <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#f6f8f2" }}><ActivityIndicator color="#1b4332" /></View>;
+  if (!activeUser) return <View style={{ flex: 1, justifyContent: "center", padding: 22, backgroundColor: "#f6f8f2" }}>
+    <Text style={{ color: "#1b4332", fontSize: 13, fontWeight: "900" }}>CIRCULAR AGRI-MARKET · FIELD OPERATIONS</Text>
+    <Text style={{ color: "#1b4332", fontSize: 29, fontWeight: "900", marginTop: 8 }}>Agent sign in</Text>
+    <Text style={{ color: "#52665a", marginTop: 6 }}>Agent accounts are issued by an administrator. Contact your supervisor if you do not have your one-time password.</Text>
+    {!agentFirebaseConfigured() && <Text style={{ color: "#8a4b08", marginTop: 12 }}>Sign-in setup is pending. Configure Firebase web settings using the provided `.env.example`, then rebuild.</Text>}
+    {authError ? <Text style={{ color: "#b42318", marginTop: 12 }}>{authError}</Text> : null}
+    <Field label="Work email" value={loginForm.email} onChangeText={(value) => setLoginForm({ ...loginForm, email: value })} />
+    <Field label="Password" value={loginForm.password} onChangeText={(value) => setLoginForm({ ...loginForm, password: value })} />
+    <Pressable disabled={busy || !agentFirebaseConfigured()} onPress={() => void signIn()} style={{ backgroundColor: "#1b4332", padding: 14, borderRadius: 10, marginTop: 16, opacity: busy || !agentFirebaseConfigured() ? 0.6 : 1 }}><Text style={{ color: "white", textAlign: "center", fontWeight: "900" }}>{busy ? "Signing in..." : "Sign in"}</Text></Pressable>
+  </View>;
+  if (passwordChangeRequired) return <ScrollView contentContainerStyle={{ flexGrow: 1, justifyContent: "center", padding: 22, backgroundColor: "#f6f8f2" }}>
+    <Text style={{ color: "#1b4332", fontSize: 13, fontWeight: "900" }}>FIRST SIGN-IN SECURITY</Text>
+    <Text style={{ color: "#1b4332", fontSize: 27, fontWeight: "900", marginTop: 8 }}>Choose your own password</Text>
+    <Text style={{ color: "#52665a", marginTop: 7 }}>Replace the temporary password before using field records.</Text>
+    {authError ? <Text style={{ color: "#b42318", marginTop: 12 }}>{authError}</Text> : null}
+    <Field label="New password (at least 10 characters)" value={loginForm.newPassword} onChangeText={(value) => setLoginForm({ ...loginForm, newPassword: value })} />
+    <Field label="Confirm new password" value={loginForm.confirmPassword} onChangeText={(value) => setLoginForm({ ...loginForm, confirmPassword: value })} />
+    <Pressable disabled={busy} onPress={() => void changeTemporaryPassword()} style={{ backgroundColor: "#1b4332", padding: 14, borderRadius: 10, marginTop: 16 }}><Text style={{ color: "white", textAlign: "center", fontWeight: "900" }}>{busy ? "Updating..." : "Update password"}</Text></Pressable>
+    <Pressable onPress={() => { void signOutAgent(); }} style={{ padding: 14, marginTop: 8 }}><Text style={{ textAlign: "center", color: "#1b4332" }}>Sign out</Text></Pressable>
+  </ScrollView>;
+
   const activeFarmer = farmers.find((farmer) => farmer.id === selectedFarmer);
   const activeFarmerPlots = plots.filter((plot) => plot.farmerId === selectedFarmer);
   const relevantPlots = activeFarmerPlots.length ? activeFarmerPlots : queue.filter((item) => item.path === "/plots" && (item.body as FarmPlot).farmerId === selectedFarmer).map((item) => item.body as FarmPlot);
@@ -125,6 +209,7 @@ export default function App() {
     <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
       <Text style={{ fontSize: 12, fontWeight: "900", color: "#1b4332" }}>CIRCULAR AGRI-MARKET · FIELD OPERATIONS</Text>
       <Text style={{ fontSize: 25, fontWeight: "900", color: "#1b4332", marginTop: 4 }}>Agent workspace</Text>
+      <View style={{ flexDirection: "row", justifyContent: "space-between", marginTop: 4 }}><Text style={{ color: "#52665a" }}>{activeUser.email}</Text><Pressable onPress={() => { void signOutAgent(); }}><Text style={{ fontWeight: "700", color: "#1b4332" }}>Sign out</Text></Pressable></View>
       <View style={{ backgroundColor: online ? "#dcfce7" : "#ffedd5", borderRadius: 9, padding: 10, marginTop: 10 }}>
         <Text style={{ color: online ? "#166534" : "#9a3412", fontWeight: "800" }}>{!online ? `Offline mode · ${queued} records queued` : syncing ? `Syncing · ${queued} records remaining` : queued ? `Online · ${queued} records queued for sync` : "Online · all data synced"}</Text>
       </View>

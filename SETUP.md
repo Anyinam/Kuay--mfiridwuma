@@ -1,45 +1,43 @@
-# Setup
+# Circular Agri-Market setup
 
-## Prerequisites
+## Requirements
 
-- Node.js 20 or newer
-- npm 10 or newer
-- Expo Go or Android/iOS development tooling for mobile apps
+- Node.js 20+ and npm
+- Docker Engine with Docker Compose (for the full web stack)
+- A Firebase project with Authentication enabled
 
-## Install
+## Firebase configuration
+
+Enable **Email/Password** and **Phone** providers in Firebase Authentication. Add the buyer portal domain to Firebase's authorized domains. Phone authentication uses reCAPTCHA on web and native Firebase Auth on Android/iOS.
+
+1. Copy the root `.env.example` to `.env`. Fill the Firebase web app values from Firebase Project settings. Keep the API URLs pointed at the API's public origin; for local Docker they are `http://localhost:4000`.
+2. Copy `backend/.env.example` to `backend/.env`. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` from a Firebase service account. For `FIREBASE_PRIVATE_KEY`, preserve newlines as `\n`. Configure `CORS_ORIGINS` for the actual buyer, farmer, and agent web origins.
+3. Set `BOOTSTRAP_ADMIN_EMAIL` to the operator's verified buyer-portal email and `BOOTSTRAP_ADMIN_TOKEN` to a long, unique secret. These backend-only values authorize the first administrator setup; never expose or commit them.
+4. For Android/iOS native builds, place Firebase's `google-services.json` in both `farmer-app/` and `agent-app/`, and `GoogleService-Info.plist` in each app's native project configuration. These files are not needed for the browser builds. The native apps use React Native Firebase and require an Expo development build; Expo Go does not include these native modules.
+
+Firebase Auth custom claims are assigned by the backend. Buyers register with email/password and must verify their email. Farmers verify their phone by SMS OTP; an existing field-agent farmer profile is linked by its verified phone number. Administrators create agent accounts in the protected **Agents** workspace and give each agent the one-time password shown at creation. Agents must replace it at first sign-in.
+
+The root `.env` values used by Docker are build-time values for browser apps. Rebuild the relevant services after changing them. For local Expo development, put the `EXPO_PUBLIC_*` values in `farmer-app/.env.local` and `agent-app/.env.local`. For local Next.js development, put the `NEXT_PUBLIC_*` values in `buyer-web-app/.env.local`. Never put backend service-account keys or the admin bootstrap token in a client app's environment.
+
+## Run locally
 
 ```bash
 npm install
-```
-
-## Environment
-
-Copy each `.env.example` to `.env` or `.env.local` and add provider credentials:
-
-- `backend/.env.example`
-- `farmer-app/.env.example`
-- `agent-app/.env.example`
-- `buyer-web-app/.env.example`
-
-Never commit real credentials. Set `PRICE_ADMIN_TOKEN` to a unique long random value in `backend/.env`; enter that same value in the Buyer Portal's **Manage prices** panel to publish/update district prices and manage buyer requests. The checked-out local `.env` uses a dev-only token and must not be used in a deployed environment.
-
-The local Docker MVP stores data in a JSON file (`/data/store.json` in the named `agri-market-data` volume). For a persistent Firebase deployment, set `STORAGE_DRIVER=firestore` and configure Firebase Admin credentials in `backend/.env`; the API will use Firestore collections. The JSON store is for single-instance development only. Back up the Docker volume if using JSON.
-
-## Run the applications
-
-```bash
 npm run dev:backend
 npm run dev:buyer
 npm run start:farmer
 npm run start:agent
 ```
 
-## Run with Docker
+In another terminal, run one or more app commands as needed. Expo native phone authentication requires a development build with the Firebase configuration above. The web builds use Firebase's browser SDK.
 
-To run the backend and all three web interfaces (the two Expo apps are exported as browser builds):
+## Run the complete web stack with Docker
 
 ```bash
+cp -n .env.example .env
 cp -n backend/.env.example backend/.env
+# Fill both environment files before exposing the services.
+docker compose config
 docker compose up --build -d
 docker compose ps
 ```
@@ -47,59 +45,33 @@ docker compose ps
 Open:
 
 - Buyer portal: `http://localhost:3000`
-- Farmer app web build: `http://localhost:8081`
-- Agent app web build: `http://localhost:8082`
+- Farmer web app: `http://localhost:8081`
+- Agent web app: `http://localhost:8082`
 - Backend health: `http://localhost:4000/health`
-- USSD API: `http://localhost:4000/api/telecom/ussd`
 
-Stop the stack:
+The Docker farmer and agent services are browser builds. For native Android/iOS installs, use Expo development or production builds and configure the native Firebase files.
 
-```bash
-docker compose down
-```
+For use from a phone on a different network, `localhost` will not reach the host computer. Set both public API URL variables in the root `.env` to the reachable HTTPS API origin, configure matching CORS origins in `backend/.env`, and rebuild the apps. Do not expose the development ports directly to the public internet; use TLS and a production reverse proxy.
 
-`docker compose down` preserves the named data volume. Do not use `docker compose down -v` unless you intend to delete saved marketplace data.
+Stop the stack with `docker compose down`. The named `agri-market-data` volume is preserved. Do not use `docker compose down -v` unless you intend to delete the local JSON data.
 
-## MVP workflows
+## Operating notes
 
-1. In the **Agent** app, register a farmer, add the farm plot and GPS boundary points, then grade a batch.
-2. In the **Farmer** app, create/link a profile, publish produce, view the current district prices, and request fertilizer. Existing farm profiles need a farm boundary with at least three `latitude,longitude` points before publishing.
-3. In the **Buyer** portal, search listings, inspect recorded provenance, and request an order. Staff can accept/reject requests under **Operations**.
-4. In **Manage prices**, enter the staff token and publish a crop/district farm-gate and buyer price. Published prices are shared with farmer and buyer views and are used to calculate the order request total.
-5. Agent-created offline records are retained in a local queue and posted to the API in sequence when connectivity returns. A failed record remains queued and displays a sync error.
-6. On USSD, option 1 reads published district prices, option 3 records a field-agent visit request, and option 4 reports recorded order payment status.
+- The local Compose stack uses a JSON file in a named volume and is for single-instance development. For multi-instance or production deployment, set `STORAGE_DRIVER=firestore` and deploy with a secured Firebase service account.
+- The first administrator signs in to the buyer portal using the configured verified email, then completes **Authorized staff only** setup with the bootstrap token. Afterward, use the protected admin workspace to publish district prices/weather advisories and issue/disable agent accounts.
+- Farmers can create a profile after phone verification, then add a plot and list forecasted or harvested produce. Agents can onboard farmers, add plots, and record graded batches. Their offline queue is retained on the device and is only cleared after successful API sync.
+- Buyer order requests are not payment authorization. MoMo escrow, settlement, payouts, provider SMS/IVR calls, and shipment carrier integrations are not enabled by these MVP adapters. Configure and test provider integrations before accepting real payments or dispatching communications.
 
-Order acceptance is not payment settlement. OTP identity verification, live MoMo/escrow disbursement, SMS/IVR provider calls, logistics integrations, and production-grade role-based user authentication are not implemented. Do not treat this MVP or its development admin token as production-ready.
+## API endpoints
 
-The API listens on `http://localhost:4000`. Health check:
-
-```bash
-curl http://localhost:4000/health
-```
-
-## Key API endpoints
-
+- `GET /health`
+- `POST /api/auth/register/buyer`, `POST /api/auth/register/farmer`
+- `POST /api/auth/bootstrap-admin`, `POST /api/auth/agents`, `GET /api/auth/agents`
 - `POST /api/telecom/ussd`
-- `POST /api/services/advisory`
-- `POST /api/services/payout`
-- `POST /api/services/allocate-processing`
-- `GET/POST /api/farmers`
-- `GET/POST /api/plots`
-- `GET/POST /api/batches`
+- `GET/POST /api/farmers`, `GET/POST /api/plots`, `GET/POST /api/batches`
 - `GET /api/batches/:batchId/traceability`
-- `GET/PUT /api/market/prices` (`PUT` requires the staff bearer token)
-- `GET/POST /api/orders`
-- `PATCH /api/orders/:orderId/fulfillment` (requires the staff bearer token)
+- `GET/PUT /api/market/prices`, `GET/PUT /api/advisories`
+- `GET/POST /api/orders`, `PATCH /api/orders/:orderId/fulfillment`
 - `GET/POST /api/fertilizer-orders`
 
-Example USSD payload:
-
-```bash
-curl -X POST http://localhost:4000/api/telecom/ussd \
-  -H "Content-Type: application/json" \
-  -d '{"sessionId":"demo-1","phoneNumber":"+233501234567","text":""}'
-```
-
-## Provider integration
-
-The MoMo, SMS, and IVR endpoints are adapter placeholders and do not initiate real charges, payouts, SMS, or voice calls. Implement and test provider adapters for Paystack/Hubtel and Africa's Talking before accepting real payments or sending messages. USSD responses use Africa's Talking/Hubtel-compatible `CON` and `END` conventions.
+Protected endpoints require `Authorization: Bearer <Firebase ID token>`. Public prices, published advisories, and redacted public farmer profiles do not require a token.
