@@ -14,6 +14,8 @@ const config = {
   appId: process.env.EXPO_PUBLIC_FIREBASE_APP_ID
 };
 
+let webRecaptchaVerifier: RecaptchaVerifier | null = null;
+
 function getWebAuth() {
   if (!config.apiKey || !config.authDomain || !config.projectId || !config.appId) {
     throw new Error("Firebase sign-in is not configured. Set the EXPO_PUBLIC_FIREBASE_* variables and rebuild.");
@@ -32,8 +34,8 @@ export type PhoneChallenge = { confirm: (code: string) => Promise<NativeUser> };
 export async function requestPhoneCode(phoneNumber: string): Promise<PhoneChallenge> {
   if (Platform.OS === "web") {
     const auth = getWebAuth();
-    const verifier = new RecaptchaVerifier(auth, "farmer-recaptcha", { size: "invisible" });
-    const confirmation = await signInWithPhoneNumber(auth, phoneNumber, verifier);
+    webRecaptchaVerifier ??= new RecaptchaVerifier(auth, "farmer-recaptcha", { size: "invisible" });
+    const confirmation = await signInWithPhoneNumber(auth, phoneNumber, webRecaptchaVerifier);
     return { confirm: async (code) => (await confirmation.confirm(code)).user as unknown as NativeUser };
   }
   const { default: nativeAuth } = await import("@react-native-firebase/auth");

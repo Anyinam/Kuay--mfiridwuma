@@ -20,7 +20,7 @@ export default function Page() {
   const [authReady, setAuthReady] = useState(false);
   const [view, setView] = useState<View>("Marketplace");
   const [authMode, setAuthMode] = useState<AuthMode>("login");
-  const [form, setForm] = useState({ email: "", password: "", confirmPassword: "", displayName: "", bootstrapToken: "" });
+  const [form, setForm] = useState({ email: "", password: "", confirmPassword: "", displayName: "" });
   const [prices, setPrices] = useState<MarketPrice[]>([]);
   const [advisories, setAdvisories] = useState<WeatherAdvisory[]>([]);
   const [batches, setBatches] = useState<HarvestBatch[]>([]);
@@ -153,7 +153,7 @@ export default function Page() {
         const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
         setRole(currentRole);
         if (currentRole) await loadWorkspace(currentRole);
-        else setNotice("Signed in. Complete your buyer profile or use authorized administrator setup.");
+        else setNotice("Signed in. Complete your buyer profile to continue.");
       }
     } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not authenticate."); }
     finally { setAuthBusy(false); }
@@ -187,22 +187,6 @@ export default function Page() {
       await loadWorkspace("buyer", "Marketplace");
       setNotice("Buyer account ready.");
     } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not complete buyer registration."); }
-    finally { setAuthBusy(false); }
-  }
-
-  async function bootstrapAdmin(event: React.FormEvent) {
-    event.preventDefault();
-    setError(""); setNotice(""); setAuthBusy(true);
-    try {
-      await api("/auth/bootstrap-admin", { method: "POST", headers: { "X-Bootstrap-Admin-Token": form.bootstrapToken } });
-      const currentUser = getFirebaseAuth().currentUser!;
-      await currentUser.getIdToken(true);
-      const token = await currentUser.getIdTokenResult(true);
-      setRole(String(token.claims.role));
-      setView("Operations");
-      await loadWorkspace("admin", "Operations");
-      setNotice("Administrator workspace enabled.");
-    } catch (authError) { setError(authError instanceof Error ? authError.message : "Administrator setup failed."); }
     finally { setAuthBusy(false); }
   }
 
@@ -340,17 +324,11 @@ export default function Page() {
         </div>
       </section>}
 
-      {user && user.emailVerified && !role && <div className="mx-auto grid max-w-5xl gap-5 px-5 py-16 md:grid-cols-2">
+      {user && user.emailVerified && !role && <div className="mx-auto max-w-xl px-5 py-16">
         <form onSubmit={finishBuyerRegistration} className="rounded-2xl bg-white p-7 shadow-sm">
           <p className="font-bold text-emerald-700">BUYER REGISTRATION</p><h1 className="mt-2 text-2xl font-black">Set up your buyer profile</h1>
           <label className="mt-5 block text-sm font-bold">Your name or company name<input className={fieldClass} value={form.displayName} onChange={(event) => setForm({ ...form, displayName: event.target.value })} required minLength={2} /></label>
           <button disabled={authBusy} className="mt-5 w-full rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">{authBusy ? "Saving…" : "Continue as buyer"}</button>
-        </form>
-        <form onSubmit={bootstrapAdmin} className="rounded-2xl border border-amber-200 bg-amber-50 p-7">
-          <p className="font-bold text-amber-800">INITIAL ADMIN SETUP</p><h2 className="mt-2 text-xl font-black">Authorized staff only</h2>
-          <p className="mt-2 text-sm text-amber-950">Use the verified email and one-time bootstrap token configured by the system operator.</p>
-          <label className="mt-4 block text-sm font-bold">Bootstrap token<input type="password" className={fieldClass} value={form.bootstrapToken} onChange={(event) => setForm({ ...form, bootstrapToken: event.target.value })} required /></label>
-          <button disabled={authBusy} className="mt-4 rounded-lg border border-amber-800 px-4 py-3 font-bold text-amber-950">Set up administrator</button>
         </form>
       </div>}
 
@@ -444,8 +422,8 @@ function DashboardHeader({ view, setView, views, user, onSignOut }: { view: View
 
 function Landing({ prices, advisories, mode, setMode, form, setForm, submitAuth, busy, configured }: {
   prices: MarketPrice[]; advisories: WeatherAdvisory[]; mode: AuthMode; setMode: (mode: AuthMode) => void;
-  form: { email: string; password: string; confirmPassword: string; displayName: string; bootstrapToken: string };
-  setForm: (form: { email: string; password: string; confirmPassword: string; displayName: string; bootstrapToken: string }) => void;
+  form: { email: string; password: string; confirmPassword: string; displayName: string };
+  setForm: (form: { email: string; password: string; confirmPassword: string; displayName: string }) => void;
   submitAuth: (event: React.FormEvent) => void; busy: boolean; configured: boolean;
 }) {
   return <>

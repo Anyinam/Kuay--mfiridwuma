@@ -7,7 +7,7 @@ COPY buyer-web-app/package.json ./buyer-web-app/package.json
 COPY shared ./shared
 COPY buyer-web-app ./buyer-web-app
 
-RUN npm install --workspace @circular/shared --workspace @circular/buyer-web-app
+RUN npm install --fetch-retries=5 --fetch-timeout=300000 --workspace @circular/shared --workspace @circular/buyer-web-app
 ARG NEXT_PUBLIC_API_BASE_URL=http://localhost:4000
 ARG NEXT_PUBLIC_FIREBASE_API_KEY
 ARG NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN

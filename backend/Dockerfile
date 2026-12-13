@@ -7,7 +7,7 @@ COPY backend/package.json ./backend/package.json
 COPY shared ./shared
 COPY backend ./backend
 
-RUN npm install --workspace @circular/shared --workspace @circular/backend
+RUN npm install --fetch-retries=5 --fetch-timeout=300000 --workspace @circular/shared --workspace @circular/backend
 RUN npm run build --workspace @circular/shared
 RUN npm run build --workspace @circular/backend
 

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Router } from "express";
 import { auth } from "../config/firebase";
 import { authenticate, authenticateTemporaryPassword, allowRoles } from "../middleware/auth";
-import { insertRecord, listRecords, newId, updateRecordBy } from "../services/store";
+import { insertRecord, listRecords, newId, recordAdminBootstrap, updateRecordBy } from "../services/store";
 import type { BuyerProfile, Farmer } from "@circular/shared";
 import { farmerSchema } from "@circular/shared";
 
@@ -89,16 +89,44 @@ authRouter.post("/bootstrap-admin", authenticate, async (req, res) => {
   const expectedEmail = (process.env.BOOTSTRAP_ADMIN_EMAIL || "").toLowerCase();
   const providedToken = req.header("x-bootstrap-admin-token");
   const bootstrapToken = process.env.BOOTSTRAP_ADMIN_TOKEN;
-  if (!bootstrapToken || !expectedEmail || !providedToken || providedToken !== bootstrapToken || req.user!.email?.toLowerCase() !== expectedEmail || !req.user!.email_verified) {
+  if (!bootstrapToken || !expectedEmail || !providedToken || providedToken !== bootstrapToken) {
     res.status(403).json({ error: "This verified account is not authorized to bootstrap an administrator." });
     return;
   }
-  if (req.user!.role && req.user!.role !== "admin") {
-    res.status(409).json({ error: "This account already has an assigned role." });
+  const completed = (await listRecords<{ id: string }>("system")).some((record) => record.id === "admin-bootstrap");
+  if (completed) {
+    res.status(409).json({ error: "Administrator setup has already been completed." });
     return;
   }
   const firebaseUser = await auth.getUser(req.user!.uid);
+  if (firebaseUser.email?.toLowerCase() !== expectedEmail || !firebaseUser.emailVerified) {
+    res.status(403).json({ error: "This verified account is not authorized to bootstrap an administrator." });
+    return;
+  }
+  if (firebaseUser.customClaims?.role) {
+    res.status(409).json({ error: "This account already has an assigned role." });
+    return;
+  }
+  let pageToken: string | undefined;
+  do {
+    const users = await auth.listUsers(1000, pageToken);
+    if (users.users.some((user) => user.customClaims?.role === "admin")) {
+      res.status(409).json({ error: "An administrator is already configured." });
+      return;
+    }
+    pageToken = users.pageToken;
+  } while (pageToken);
+
   await auth.setCustomUserClaims(req.user!.uid, { ...(firebaseUser.customClaims || {}), role: "admin", forcePasswordChange: false });
+  const recorded = await recordAdminBootstrap({
+    id: "admin-bootstrap",
+    uid: req.user!.uid,
+    createdAt: new Date().toISOString()
+  });
+  if (!recorded) {
+    res.status(409).json({ error: "Administrator setup has already been completed." });
+    return;
+  }
   res.json({ role: "admin", refreshToken: true });
 });
 

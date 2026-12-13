@@ -11,7 +11,7 @@ test("accepted orders reserve stock, and cancellation releases it", async (t) =>
   process.env.STORAGE_DRIVER = "json";
   t.after(async () => rm(directory, { recursive: true, force: true }));
 
-  const { insertRecord, transitionOrder } = await import("./store.js");
+  const { insertRecord, listRecords, recordAdminBootstrap, transitionOrder } = await import("./store.js");
   const batch: HarvestBatch = {
     batchId: "batch-1",
     farmerId: "farmer-1",
@@ -51,4 +51,11 @@ test("accepted orders reserve stock, and cancellation releases it", async (t) =>
 
   assert.ok("order" in await transitionOrder("first", "Cancelled", "Crop shortfall"));
   assert.ok("order" in await transitionOrder("second", "Accepted"));
+
+  const bootstrapClaims = await Promise.all([
+    recordAdminBootstrap({ id: "admin-bootstrap", uid: "operator-1", createdAt: new Date().toISOString() }),
+    recordAdminBootstrap({ id: "admin-bootstrap", uid: "operator-2", createdAt: new Date().toISOString() })
+  ]);
+  assert.equal(bootstrapClaims.filter(Boolean).length, 1);
+  assert.equal((await listRecords<{ id: string }>("system")).filter((record) => record.id === "admin-bootstrap").length, 1);
 });

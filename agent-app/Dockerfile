@@ -7,7 +7,8 @@ COPY agent-app/package.json ./agent-app/package.json
 COPY shared ./shared
 COPY agent-app ./agent-app
 
-RUN npm install --workspace @circular/shared --workspace @circular/agent-app
+RUN npm install --fetch-retries=5 --fetch-timeout=300000 --workspace @circular/shared --workspace @circular/agent-app \
+    && test -x /app/node_modules/.bin/expo
 ARG EXPO_PUBLIC_API_BASE_URL=http://localhost:4000
 ARG EXPO_PUBLIC_FIREBASE_API_KEY
 ARG EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN

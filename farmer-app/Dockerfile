@@ -7,7 +7,8 @@ COPY farmer-app/package.json ./farmer-app/package.json
 COPY shared ./shared
 COPY farmer-app ./farmer-app
 
-RUN npm install --workspace @circular/shared --workspace @circular/farmer-app
+RUN npm install --fetch-retries=5 --fetch-timeout=300000 --workspace @circular/shared --workspace @circular/farmer-app \
+    && test -x /app/node_modules/.bin/expo
 ARG EXPO_PUBLIC_API_BASE_URL=http://localhost:4000
 ARG EXPO_PUBLIC_FIREBASE_API_KEY
 ARG EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN

@@ -5,7 +5,7 @@ import type { HarvestBatch, Order } from "@circular/shared";
 import { allocatedQuantity, reservedQuantityForBatch } from "./orderRules.js";
 
 type RecordData = Record<string, unknown>;
-type Collection = "farmers" | "plots" | "batches" | "prices" | "orders" | "fertilizerOrders" | "agentVisits" | "advisories" | "buyers";
+type Collection = "farmers" | "plots" | "batches" | "prices" | "orders" | "fertilizerOrders" | "agentVisits" | "advisories" | "buyers" | "system";
 type Database = Record<Collection, RecordData[]>;
 
 const emptyDatabase = (): Database => ({
@@ -17,7 +17,8 @@ const emptyDatabase = (): Database => ({
   fertilizerOrders: [],
   agentVisits: [],
   advisories: [],
-  buyers: []
+  buyers: [],
+  system: []
 });
 
 const filePath = process.env.DATA_FILE || path.resolve(process.cwd(), "data/store.json");
@@ -78,6 +79,27 @@ export async function findRecord<T extends object>(
 ): Promise<T | undefined> {
   const records = await listRecords<T>(collection);
   return records.find((record) => (record as { id?: string }).id === id);
+}
+
+export function recordAdminBootstrap(record: { id: string; uid: string; createdAt: string }): Promise<boolean> {
+  return serialized(async () => {
+    const db = await firestore();
+    if (db) {
+      return db.runTransaction(async (transaction) => {
+        const reference = db.collection("system").doc(record.id);
+        const existing = await transaction.get(reference);
+        if (existing.exists) return false;
+        transaction.create(reference, record);
+        return true;
+      });
+    }
+
+    const database = await load();
+    if (database.system.some((setting) => setting.id === record.id)) return false;
+    database.system.push(record);
+    await save(database);
+    return true;
+  });
 }
 
 export function insertRecord<T extends object>(
