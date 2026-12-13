@@ -12,15 +12,18 @@ import {
   type CircularFertilizerOrder,
   type WeatherAdvisory
 } from "@circular/shared";
+import { SUPPORTED_CROPS } from "@circular/shared";
 import { authenticate, allowRoles } from "../middleware/auth";
 import {
   findRecord,
   insertRecord,
   listRecords,
   newId,
+  transitionOrder,
   updateRecordBy,
   upsertRecord
 } from "../services/store";
+import { buyerTierForQuantity, reservedQuantityForBatch } from "../services/orderRules";
 
 export const apiRouter = Router();
 
@@ -175,7 +178,17 @@ apiRouter.get("/batches", authenticate, async (req, res) => {
     const districtFarmerIds = new Set(farmers.filter((farmer) => farmer.district === district).map((farmer) => farmer.id));
     batches = batches.filter((batch) => districtFarmerIds.has(batch.farmerId));
   }
-  res.json(batches);
+  const orders = await listRecords<Order>("orders");
+  const batchesWithAvailability = batches.map((batch) => {
+    const reservedKg = reservedQuantityForBatch(batch.batchId, batch.weightKg, orders);
+    return {
+      ...batch,
+      availabilityMode: batch.availabilityMode || (batch.status === "Forecasted" ? "PRE_HARVEST" : "HUB_STOCKED"),
+      reservedKg,
+      availableKg: Math.max(0, batch.weightKg - reservedKg)
+    };
+  });
+  res.json(batchesWithAvailability);
 });
 
 apiRouter.post("/batches", authenticate, async (req, res) => {
@@ -190,6 +203,14 @@ apiRouter.post("/batches", authenticate, async (req, res) => {
   };
   const batch = parseOrRespond(harvestBatchSchema, input, res);
   if (!batch) return;
+  batch.availabilityMode ||= batch.status === "Forecasted" ? "PRE_HARVEST" : "HUB_STOCKED";
+  if (
+    (batch.availabilityMode === "PRE_HARVEST" && batch.status !== "Forecasted") ||
+    (batch.availabilityMode === "HUB_STOCKED" && batch.status !== "Harvested")
+  ) {
+    res.status(400).json({ error: "Pre-harvest listings must be forecasted; hub-stocked listings must be harvested." });
+    return;
+  }
   if (req.user.role === "agent") batch.verifiedByAgentId = req.user.uid;
   if (req.user.role === "farmer") {
     const ownFarmer = (await listRecords<Farmer>("farmers")).find((farmer) => farmer.authUid === req.user!.uid || farmer.id === req.user!.uid);
@@ -215,6 +236,13 @@ apiRouter.post("/batches", authenticate, async (req, res) => {
   if (plot.farmerId !== batch.farmerId) {
     res.status(400).json({ error: "The selected farm plot does not belong to this farmer." });
     return;
+  }
+  if (batch.availabilityMode === "PRE_HARVEST") {
+    const expectedHarvestDate = Date.parse(plot.expectedHarvestDate);
+    if (!Number.isFinite(expectedHarvestDate) || expectedHarvestDate <= Date.now()) {
+      res.status(400).json({ error: "A pre-harvest forecast requires a future expected harvest date on its farm plot." });
+      return;
+    }
   }
   await insertRecord("batches", batch);
   res.status(201).json(batch);
@@ -265,7 +293,7 @@ apiRouter.put("/market/prices", authenticate, async (req, res) => {
   if (!requirePriceAdmin(req, res)) return;
   const input = req.body as Partial<MarketPrice>;
   if (
-    !["Maize", "Cassava"].includes(input.cropType || "") ||
+    !SUPPORTED_CROPS.includes(input.cropType as (typeof SUPPORTED_CROPS)[number]) ||
     typeof input.district !== "string" || !input.district.trim() ||
     typeof input.farmGatePriceGHS !== "number" || input.farmGatePriceGHS <= 0 ||
     typeof input.marketPriceGHS !== "number" || input.marketPriceGHS <= 0
@@ -310,11 +338,21 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
     res.status(403).json({ error: "A registered buyer account is required to request supply." });
     return;
   }
-  const { buyerName, batchIds } = req.body as {
-    buyerId?: string; buyerName?: string; batchIds?: string[];
+  const { buyerName, batchIds, quantityKg, fulfillmentOption, deliveryZone, preHarvestTermsAccepted } = req.body as {
+    buyerId?: string;
+    buyerName?: string;
+    batchIds?: string[];
+    quantityKg?: number;
+    fulfillmentOption?: string;
+    deliveryZone?: string;
+    preHarvestTermsAccepted?: boolean;
   };
   if (!Array.isArray(batchIds) || batchIds.length === 0) {
     res.status(400).json({ error: "Provide at least one batchId." });
+    return;
+  }
+  if (new Set(batchIds).size !== batchIds.length) {
+    res.status(400).json({ error: "A batch can only appear once in an order." });
     return;
   }
   const batches = await listRecords<HarvestBatch>("batches");
@@ -323,7 +361,6 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
     res.status(404).json({ error: "One or more selected batches were not found." });
     return;
   }
-  const existingOrders = await listRecords<Order & { fulfillmentStatus?: string }>("orders");
   const unavailableHarvest = (selected as HarvestBatch[]).find((batch) =>
     batch.status !== "Forecasted" && batch.status !== "Harvested"
   );
@@ -331,15 +368,43 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
     res.status(409).json({ error: `Batch ${unavailableHarvest.batchId} is not available for a buyer order.` });
     return;
   }
-  const unavailableBatch = batchIds.find((batchId) => existingOrders.some((order) =>
-    order.batchIds.includes(batchId) && order.fulfillmentStatus !== "Rejected"
-  ));
-  if (unavailableBatch) {
-    res.status(409).json({ error: `Batch ${unavailableBatch} already has an active order request.` });
-    return;
-  }
   const marketPrices = await listRecords<MarketPrice & { id: string }>("prices");
   const batchRecords = selected as HarvestBatch[];
+  if (quantityKg !== undefined && (batchIds.length !== 1 || typeof quantityKg !== "number" || !Number.isFinite(quantityKg) || quantityKg <= 0)) {
+    res.status(400).json({ error: "Provide a positive quantity for a single-batch order." });
+    return;
+  }
+  const allocations = batchRecords.map((batch) => ({
+    batchId: batch.batchId,
+    quantityKg: quantityKg === undefined ? batch.weightKg : quantityKg
+  }));
+  const totalWeightKg = allocations.reduce((sum, allocation) => sum + allocation.quantityKg, 0);
+  if (totalWeightKg < 15) {
+    res.status(400).json({ error: "The minimum buyer order is 15 kg." });
+    return;
+  }
+  const buyerTier = buyerTierForQuantity(totalWeightKg);
+  const selectedFulfillment = fulfillmentOption || "CITY_HUB_PICKUP";
+  if (!["CITY_HUB_PICKUP", "DOORSTEP_DELIVERY", "DIRECT_TO_BUYER"].includes(selectedFulfillment)) {
+    res.status(400).json({ error: "Choose city-hub pickup, doorstep delivery, or direct buyer delivery." });
+    return;
+  }
+  const normalizedDeliveryZone = typeof deliveryZone === "string" ? deliveryZone.trim() : "";
+  if (selectedFulfillment !== "CITY_HUB_PICKUP" && !normalizedDeliveryZone) {
+    res.status(400).json({ error: "Provide a delivery zone or destination for the operations team." });
+    return;
+  }
+  if (selectedFulfillment === "DIRECT_TO_BUYER" && totalWeightKg < 1000) {
+    res.status(400).json({ error: "Direct-to-buyer truck delivery is available for orders of 1,000 kg or more." });
+    return;
+  }
+  const isPreHarvest = batchRecords.some((batch) =>
+    (batch.availabilityMode || (batch.status === "Forecasted" ? "PRE_HARVEST" : "HUB_STOCKED")) === "PRE_HARVEST"
+  );
+  if (isPreHarvest && preHarvestTermsAccepted !== true) {
+    res.status(400).json({ error: "Accept the pre-harvest request conditions before requesting forecasted supply." });
+    return;
+  }
   const priceRecords = await Promise.all(batchRecords.map(async (batch) => {
     const farmer = await findRecord<Farmer>("farmers", batch.farmerId);
     return marketPrices.find((item) => item.cropType === batch.cropType && item.district === farmer?.district);
@@ -348,14 +413,33 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
     res.status(409).json({ error: "A market price is not available for a selected batch's district and crop." });
     return;
   }
-  const totalWeightKg = batchRecords.reduce((sum, batch) => sum + batch.weightKg, 0);
-  const totalAmountGHS = batchRecords.reduce((sum, batch, index) => sum + batch.weightKg * priceRecords[index]!.marketPriceGHS, 0);
+  const activeOrders = await listRecords<Order>("orders");
+  for (const allocation of allocations) {
+    const batch = batchRecords.find((item) => item.batchId === allocation.batchId)!;
+    const reservedKg = reservedQuantityForBatch(batch.batchId, batch.weightKg, activeOrders);
+    if (reservedKg + allocation.quantityKg > batch.weightKg) {
+      res.status(409).json({ error: `Only ${Math.max(0, batch.weightKg - reservedKg)} kg remains available in batch ${batch.batchId}.` });
+      return;
+    }
+  }
+  const totalAmountGHS = allocations.reduce((sum, allocation, index) =>
+    sum + allocation.quantityKg * priceRecords[index]!.marketPriceGHS, 0);
   const commissionRate = 0.05;
   const order: Order & { buyerName: string; createdAt: string } = {
     id: newId("order"),
     buyerId: req.user.uid,
     buyerName: typeof buyerName === "string" && buyerName.trim() ? buyerName.trim() : (req.user!.email || "Buyer"),
     batchIds,
+    allocations,
+    quantityKg: totalWeightKg,
+    buyerTier,
+    manualReviewRequired: buyerTier === "MANUAL_REVIEW",
+    fulfillmentOption: selectedFulfillment as Order["fulfillmentOption"],
+    deliveryZone: selectedFulfillment === "CITY_HUB_PICKUP" ? undefined : normalizedDeliveryZone,
+    ...(isPreHarvest ? {
+      preHarvestTermsAcceptedAt: new Date().toISOString(),
+      preHarvestTermsVersion: "pre-harvest-pilot-v1"
+    } : {}),
     totalWeightKg,
     pricePerKgGHS: Number((totalAmountGHS / totalWeightKg).toFixed(2)),
     commissionRate,
@@ -371,26 +455,34 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
 
 apiRouter.patch("/orders/:orderId/fulfillment", authenticate, async (req, res) => {
   if (!requirePriceAdmin(req, res)) return;
-  const { fulfillmentStatus } = req.body as { fulfillmentStatus?: string };
-  if (!["Accepted", "Rejected"].includes(fulfillmentStatus || "")) {
-    res.status(400).json({ error: "Set fulfillmentStatus to Accepted or Rejected." });
+  const { fulfillmentStatus, cancellationReason } = req.body as { fulfillmentStatus?: string; cancellationReason?: string };
+  const normalizedCancellationReason = typeof cancellationReason === "string" ? cancellationReason.trim() : "";
+  if (!["Accepted", "Rejected", "Cancelled"].includes(fulfillmentStatus || "")) {
+    res.status(400).json({ error: "Set fulfillmentStatus to Accepted, Rejected, or Cancelled." });
     return;
   }
-  const order = await findRecord<Order & { fulfillmentStatus?: string }>("orders", String(req.params.orderId));
-  if (!order) {
-    res.status(404).json({ error: "Order not found." });
+  if (fulfillmentStatus === "Cancelled" && !normalizedCancellationReason) {
+    res.status(400).json({ error: "Provide a reason when cancelling an accepted order." });
     return;
   }
-  if (order.fulfillmentStatus !== "Requested") {
-    res.status(409).json({ error: `Order is already ${order.fulfillmentStatus || "processed"}.` });
-    return;
-  }
-  const updated = await updateRecordBy<Order & { fulfillmentStatus?: string }>(
-    "orders",
-    (item) => item.id === order.id,
-    { fulfillmentStatus: fulfillmentStatus as "Accepted" | "Rejected" }
+  const result = await transitionOrder(
+    String(req.params.orderId),
+    fulfillmentStatus as Order["fulfillmentStatus"],
+    normalizedCancellationReason || undefined
   );
-  res.json(updated);
+  if ("error" in result) {
+    if (result.error === "not_found") {
+      res.status(404).json({ error: "Order not found." });
+      return;
+    }
+    if (result.error === "invalid_transition") {
+      res.status(409).json({ error: "Only requested orders can be accepted or rejected, and only accepted orders can be cancelled." });
+      return;
+    }
+    res.status(409).json({ error: `There is not enough unreserved supply to accept this order${result.batchId ? ` for batch ${result.batchId}` : ""}.` });
+    return;
+  }
+  res.json(result.order);
 });
 
 apiRouter.get("/fertilizer-orders", authenticate, async (req, res) => {
@@ -581,7 +673,11 @@ apiRouter.patch("/batches/:batchId/status", authenticate, async (req, res) => {
   const updated = await updateRecordBy<HarvestBatch>(
     "batches",
     (item) => item.batchId === batch.batchId,
-    { status: status as HarvestBatch["status"] }
+    {
+      status: status as HarvestBatch["status"],
+      ...(status === "Forecasted" ? { availabilityMode: "PRE_HARVEST" as const } : {}),
+      ...(status === "Harvested" ? { availabilityMode: "HUB_STOCKED" as const } : {})
+    }
   );
   res.json(updated);
 });

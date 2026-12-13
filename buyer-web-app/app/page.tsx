@@ -2,7 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { User } from "firebase/auth";
-import type { Farmer, FarmPlot, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
+import type { Farmer, FarmPlot, FulfillmentOption, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
+import { SUPPORTED_CROPS } from "@circular/shared";
 import { api } from "../lib/api";
 import { firebaseConfigured, getFirebaseAuth } from "../lib/firebase";
 
@@ -29,6 +30,8 @@ export default function Page() {
   const [agents, setAgents] = useState<{ uid: string; email?: string; displayName?: string; disabled: boolean; createdAt?: string }[]>([]);
   const [createdAgent, setCreatedAgent] = useState<{ email: string; temporaryPassword: string } | null>(null);
   const [selected, setSelected] = useState<Listing | null>(null);
+  const [orderListing, setOrderListing] = useState<Listing | null>(null);
+  const [orderForm, setOrderForm] = useState({ quantityKg: "15", fulfillmentOption: "CITY_HUB_PICKUP" as FulfillmentOption, deliveryZone: "", preHarvestTermsAccepted: false });
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
@@ -119,7 +122,7 @@ export default function Page() {
   }, [loadWorkspace, reloadPublic]);
 
   const listings = useMemo(() => batches
-    .filter((batch) => batch.status === "Forecasted" || batch.status === "Harvested")
+    .filter((batch) => (batch.status === "Forecasted" || batch.status === "Harvested") && (batch.availableKg ?? batch.weightKg) >= 15)
     .map((batch) => {
       const farmer = farmers.find((item) => item.id === batch.farmerId);
       return { ...batch, farmer, plot: plots.find((plot) => plot.id === batch.farmPlotId), price: prices.find((price) => price.cropType === batch.cropType && price.district === farmer?.district) };
@@ -213,18 +216,39 @@ export default function Page() {
     void loadWorkspace(currentRole, next);
   }
 
-  async function createOrder(item: Listing) {
+  function openOrderForm(item: Listing) {
     if (!item.price) {
       setError(`No verified buyer price is set for ${item.cropType} in ${item.farmer?.district || "this district"}.`);
       return;
     }
+    setError("");
+    setOrderListing(item);
+    setOrderForm({
+      quantityKg: String(Math.min(15, item.availableKg ?? item.weightKg)),
+      fulfillmentOption: "CITY_HUB_PICKUP",
+      deliveryZone: "",
+      preHarvestTermsAccepted: false
+    });
+  }
+
+  async function createOrder(event: React.FormEvent) {
+    event.preventDefault();
+    if (!orderListing) return;
     setError(""); setNotice("");
     try {
       const order = await api<Order>("/orders", {
         method: "POST",
-        body: JSON.stringify({ buyerName: user?.displayName || user?.email, batchIds: [item.batchId] })
+        body: JSON.stringify({
+          buyerName: user?.displayName || user?.email,
+          batchIds: [orderListing.batchId],
+          quantityKg: Number(orderForm.quantityKg),
+          fulfillmentOption: orderForm.fulfillmentOption,
+          deliveryZone: orderForm.deliveryZone,
+          preHarvestTermsAccepted: orderForm.preHarvestTermsAccepted
+        })
       });
-      setNotice(`Order request created (${order.id}). This is a request only; it does not charge or settle payment.`);
+      setOrderListing(null);
+      setNotice(`Request ${order.id} sent for ${order.quantityKg} kg. No payment was collected; the team must review and confirm it.`);
       await loadWorkspace("buyer", "Orders");
       setView("Orders");
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not request supply."); }
@@ -254,11 +278,15 @@ export default function Page() {
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not publish advisory."); }
   }
 
-  async function setOrderFulfillment(orderId: string, fulfillmentStatus: "Accepted" | "Rejected") {
+  async function setOrderFulfillment(orderId: string, fulfillmentStatus: "Accepted" | "Rejected" | "Cancelled", cancellationReason?: string) {
     setError(""); setNotice("");
     try {
-      await api(`/orders/${encodeURIComponent(orderId)}/fulfillment`, { method: "PATCH", body: JSON.stringify({ fulfillmentStatus }) });
-      setNotice(`Order ${fulfillmentStatus.toLowerCase()}. Payment remains pending until a provider is configured.`);
+      await api(`/orders/${encodeURIComponent(orderId)}/fulfillment`, { method: "PATCH", body: JSON.stringify({ fulfillmentStatus, cancellationReason }) });
+      setNotice(fulfillmentStatus === "Accepted"
+        ? "Order accepted and quantity reserved. Payment is not collected in this pilot."
+        : fulfillmentStatus === "Cancelled"
+          ? "Accepted order cancelled and its quantity released."
+          : `Order ${fulfillmentStatus.toLowerCase()}.`);
       await loadWorkspace("admin", "Operations");
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not update order."); }
   }
@@ -333,23 +361,23 @@ export default function Page() {
         {loading && <p className="py-10 text-slate-600">Loading your workspace…</p>}
         {!loading && view === "Marketplace" && (role === "buyer" || role === "admin") && <section className="py-6">
           <div className="mb-6 rounded-2xl bg-emerald-950 p-7 text-white"><h1 className="text-3xl font-black">Verified Ghanaian supply</h1><p className="mt-2 text-emerald-100">Live forecasts and harvested produce backed by farm-level traceability.</p></div>
-          <div className="overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[850px] text-left"><thead className="bg-emerald-50"><tr>{["Crop / batch", "District", "Available", "Status", "Grade", "Market price", "Actions"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
-            {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{item.weightKg.toLocaleString()} kg</td><td className="p-3">{item.status}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button>{role === "buyer" && <button onClick={() => void createOrder(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button>}</td></tr>)}
+          <div className="overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[850px] text-left"><thead className="bg-emerald-50"><tr>{["Crop / batch", "District", "Available", "Availability", "Grade", "Market price", "Actions"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
+          {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{(item.availableKg ?? item.weightKg).toLocaleString()} kg</td><td className="p-3">{item.availabilityMode === "PRE_HARVEST" || item.status === "Forecasted" ? `Pre-harvest · expected ${item.plot?.expectedHarvestDate || "date not recorded"}` : "Hub stock"}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button>{role === "buyer" && <button onClick={() => openOrderForm(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button>}</td></tr>)}
           </tbody></table>{!listings.length && <p className="p-8 text-slate-500">No live supply listings yet. New agent-verified and farmer forecasts appear here automatically.</p>}</div>
         </section>}
         {!loading && view === "Orders" && role === "buyer" && <section className="py-6"><h2 className="text-2xl font-black">My order requests</h2>
-          <div className="mt-4 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[750px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Batch", "Weight", "Total", "Fulfillment", "Payment"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
-            {orders.map((order) => <tr key={order.id} className="border-t"><td className="p-3">{order.id}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.totalWeightKg.toLocaleString()} kg</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus}</td><td className="p-3">{order.paymentStatus}</td></tr>)}
+          <div className="mt-4 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[750px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Batch", "Quantity", "Tier", "Reference total", "Fulfillment", "Status", "Payment"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
+            {orders.map((order) => <tr key={order.id} className="border-t"><td className="p-3">{order.id}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{(order.quantityKg ?? order.totalWeightKg).toLocaleString()} kg</td><td className="p-3">{order.buyerTier || "Legacy"}{order.manualReviewRequired ? " · team review" : ""}</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentOption || "Not specified"}</td><td className="p-3">{order.fulfillmentStatus}{order.preHarvestTermsAcceptedAt ? " · conditional forecast" : ""}</td><td className="p-3">{order.paymentStatus} · not collected</td></tr>)}
           </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No order requests yet.</p>}</div></section>}
         {!loading && view === "Operations" && role === "admin" && <section className="py-6">
           <h2 className="text-2xl font-black">Business operations</h2><p className="mt-1 text-slate-600">Manage buyer requests, visit requests, and supply status.</p>
-          <h3 className="mt-6 text-xl font-bold">Buyer fulfillment requests</h3><div className="mt-3 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[800px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Buyer", "Batches", "Weight", "Total", "Status", "Action"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
-            {orders.map((order) => <tr className="border-t" key={order.id}><td className="p-3">{order.id}</td><td className="p-3">{order.buyerName || order.buyerId}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.totalWeightKg}kg</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus}</td><td className="p-3">{order.fulfillmentStatus === "Requested" && <><button onClick={() => void setOrderFulfillment(order.id, "Accepted")} className="rounded bg-emerald-700 px-3 py-2 font-bold text-white">Accept</button><button onClick={() => void setOrderFulfillment(order.id, "Rejected")} className="ml-2 rounded border border-red-400 px-3 py-2 font-bold text-red-700">Reject</button></>}</td></tr>)}
+          <h3 className="mt-6 text-xl font-bold">Buyer fulfillment requests</h3><div className="mt-3 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[800px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Buyer", "Batches", "Quantity / tier", "Total", "Status", "Action"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
+            {orders.map((order) => <tr className="border-t" key={order.id}><td className="p-3">{order.id}</td><td className="p-3">{order.buyerName || order.buyerId}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.quantityKg ?? order.totalWeightKg} kg · {order.buyerTier || "Legacy"}{order.manualReviewRequired && <strong className="block text-amber-800">Manual review</strong>}{order.preHarvestTermsAcceptedAt && <strong className="block text-amber-800">Conditional forecast</strong>}</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus} · {order.fulfillmentOption || "—"}{order.deliveryZone ? ` (${order.deliveryZone})` : ""}</td><td className="p-3">{order.fulfillmentStatus === "Requested" && <><button onClick={() => void setOrderFulfillment(order.id, "Accepted")} className="rounded bg-emerald-700 px-3 py-2 font-bold text-white">{order.preHarvestTermsAcceptedAt ? "Accept provisional request" : "Accept & reserve"}</button><button onClick={() => void setOrderFulfillment(order.id, "Rejected")} className="ml-2 rounded border border-red-400 px-3 py-2 font-bold text-red-700">Reject</button></>}{order.fulfillmentStatus === "Accepted" && <button onClick={() => { const reason = window.prompt("Why is this accepted order being cancelled?"); if (reason?.trim()) void setOrderFulfillment(order.id, "Cancelled", reason); }} className="rounded border border-red-400 px-3 py-2 font-bold text-red-700">Cancel & release stock</button>}</td></tr>)}
           </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No buyer requests.</p>}</div>
         </section>}
         {!loading && view === "Prices" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
           <form onSubmit={savePrice} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish crop prices</h2><p className="mt-2 text-sm text-slate-600">Published market prices appear to signed-in buyers and farmers and drive buyer quote calculations.</p>
-            <label className="mt-4 block text-sm font-bold">Crop<select className={fieldClass} value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })}><option>Maize</option><option>Cassava</option></select></label>
+            <label className="mt-4 block text-sm font-bold">Crop<select className={fieldClass} value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })}>{SUPPORTED_CROPS.map((crop) => <option key={crop}>{crop}</option>)}</select></label>
             <label className="mt-3 block text-sm font-bold">District<input className={fieldClass} value={priceForm.district} onChange={(event) => setPriceForm({ ...priceForm, district: event.target.value })} required /></label>
             <label className="mt-3 block text-sm font-bold">Farm-gate price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.farmGatePriceGHS} onChange={(event) => setPriceForm({ ...priceForm, farmGatePriceGHS: event.target.value })} required /></label>
             <label className="mt-3 block text-sm font-bold">Buyer market price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.marketPriceGHS} onChange={(event) => setPriceForm({ ...priceForm, marketPriceGHS: event.target.value })} required /></label>
@@ -385,6 +413,25 @@ export default function Page() {
         <div className="flex justify-between"><div><p className="text-xs font-black text-emerald-700">TRACEABILITY LEDGER</p><h2 className="text-2xl font-black">{chosen.cropType} · {chosen.batchId}</h2></div><button onClick={() => setSelected(null)} className="rounded-lg border px-3 py-2">Close</button></div>
         <dl className="mt-5 grid grid-cols-2 gap-3 text-sm"><dt className="font-bold">Farmer</dt><dd>{chosenFarmer?.fullName || chosen.farmerId}</dd><dt className="font-bold">Region / district</dt><dd>{chosenFarmer?.region} / {chosenFarmer?.district}</dd><dt className="font-bold">Community</dt><dd>{chosenFarmer?.community}</dd><dt className="font-bold">Verified agent</dt><dd>{chosen.verifiedByAgentId || "Not recorded"}</dd><dt className="font-bold">Weight / grade</dt><dd>{chosen.weightKg}kg · {chosen.qualityGrade}</dd><dt className="font-bold">Moisture</dt><dd>{chosen.moistureContentPercent}%</dd><dt className="font-bold">Fertilizer applied</dt><dd>{chosenPlot?.fertilizerApplied ? "Yes" : "Not recorded"}</dd><dt className="font-bold">GPS polygon</dt><dd>{chosenPlot?.gpsCoordinates.map((point) => `${point.lat}, ${point.lng}`).join("; ") || "Not recorded"}</dd></dl>
       </section></div>}
+      {orderListing && <div className="fixed inset-0 z-30 grid place-items-center bg-slate-950/60 p-4" role="dialog" aria-modal="true"><form onSubmit={createOrder} className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-6">
+        <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-black text-emerald-700">SUPPLY REQUEST</p><h2 className="text-2xl font-black">{orderListing.cropType} · {orderListing.batchId}</h2><p className="mt-1 text-sm text-slate-600">{(orderListing.availableKg ?? orderListing.weightKg).toLocaleString()} kg currently available · GHS {orderListing.price?.marketPriceGHS.toFixed(2)}/kg reference price</p></div><button type="button" onClick={() => setOrderListing(null)} className="rounded-lg border px-3 py-2">Close</button></div>
+        {error && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+        <label className="mt-5 block text-sm font-bold">Quantity (kg)<input className={fieldClass} type="number" min="15" max={orderListing.availableKg ?? orderListing.weightKg} step="0.1" value={orderForm.quantityKg} onChange={(event) => setOrderForm({ ...orderForm, quantityKg: event.target.value })} required /></label>
+        {Number(orderForm.quantityKg) > 200 && Number(orderForm.quantityKg) < 1000 && <p className="mt-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Orders from 201–999 kg need manual review by the market team before confirmation.</p>}
+        <label className="mt-4 block text-sm font-bold">Fulfillment<select className={fieldClass} value={orderForm.fulfillmentOption} onChange={(event) => setOrderForm({ ...orderForm, fulfillmentOption: event.target.value as FulfillmentOption })}>
+          <option value="CITY_HUB_PICKUP">City hub pickup (no platform delivery fee)</option>
+          <option value="DOORSTEP_DELIVERY">Doorstep delivery (fee quoted by the team)</option>
+          <option value="DIRECT_TO_BUYER" disabled={Number(orderForm.quantityKg) < 1000}>Direct truck delivery (1,000 kg+)</option>
+        </select></label>
+        {orderForm.fulfillmentOption !== "CITY_HUB_PICKUP" && <label className="mt-3 block text-sm font-bold">{orderForm.fulfillmentOption === "DIRECT_TO_BUYER" ? "Buyer facility / destination" : "Delivery area / zone"}<input className={fieldClass} value={orderForm.deliveryZone} onChange={(event) => setOrderForm({ ...orderForm, deliveryZone: event.target.value })} required placeholder="For example: Accra, Madina" /><small className="mt-1 block font-normal text-slate-600">{orderForm.fulfillmentOption === "DOORSTEP_DELIVERY" ? "The team must confirm the delivery fee. No fee is calculated or collected online." : "The team will coordinate the direct truck destination with you."}</small></label>}
+        {(orderListing.availabilityMode === "PRE_HARVEST" || orderListing.status === "Forecasted") && <div className="mt-4 rounded-lg border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950">
+          <strong>Pre-harvest request — no deposit is collected.</strong>
+          <p className="mt-1">This is a forecast, not guaranteed stock or a locked purchase. The harvest weight, grade, and final availability must be confirmed before fulfillment. If the crop is short or fails, the team will contact you to revise or cancel the request. This pilot does not take or hold buyer funds.</p>
+          <label className="mt-3 flex items-start gap-2 font-semibold"><input className="mt-1" type="checkbox" checked={orderForm.preHarvestTermsAccepted} onChange={(event) => setOrderForm({ ...orderForm, preHarvestTermsAccepted: event.target.checked })} required />I understand this is a conditional, unpaid request and accept harvest confirmation before fulfillment.</label>
+        </div>}
+        <p className="mt-4 text-xs text-slate-600">{orderListing.availabilityMode === "PRE_HARVEST" || orderListing.status === "Forecasted" ? "Submitting sends a conditional forecast request. No funds are collected or held." : "Submitting sends a request to the market team. It does not charge you; hub stock is reserved only after the team accepts it."}</p>
+        <div className="mt-5 flex justify-end gap-3"><button type="button" onClick={() => setOrderListing(null)} className="rounded-lg border px-4 py-3 font-bold">Cancel</button><button disabled={Number(orderForm.quantityKg) < 15 || Number(orderForm.quantityKg) > (orderListing.availableKg ?? orderListing.weightKg) || (orderForm.fulfillmentOption !== "CITY_HUB_PICKUP" && !orderForm.deliveryZone.trim()) || ((orderListing.availabilityMode === "PRE_HARVEST" || orderListing.status === "Forecasted") && !orderForm.preHarvestTermsAccepted)} className="rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white disabled:opacity-50">Send request (no payment)</button></div>
+      </form></div>}
       {!authReady && <div className="fixed inset-0 grid place-items-center bg-white/80"><p>Loading account…</p></div>}
     </main>
   );
@@ -404,7 +451,7 @@ function Landing({ prices, advisories, mode, setMode, form, setForm, submitAuth,
   return <>
     <section className="bg-gradient-to-br from-emerald-950 via-emerald-900 to-green-800 text-white"><div className="mx-auto grid max-w-7xl gap-10 px-5 py-16 md:grid-cols-[1.1fr_.9fr] md:items-center md:py-24">
       <div><p className="font-bold tracking-[.2em] text-emerald-200">GHANA'S FARM-TO-MARKET NETWORK</p><h1 className="mt-4 max-w-2xl text-4xl font-black leading-tight md:text-6xl">Better markets for farmers. Reliable supply for business.</h1><p className="mt-5 max-w-xl text-lg leading-relaxed text-emerald-100">Connect smallholder farms with buyers through transparent prices, verified harvests and traceable local supply.</p><div className="mt-8 flex flex-wrap gap-3"><a href="#account" onClick={() => setMode("register")} className="rounded-lg bg-white px-5 py-3 font-extrabold text-emerald-950">Create a buyer account</a><a href="#market-updates" className="rounded-lg border border-emerald-200 px-5 py-3 font-bold text-white">View market updates</a></div>
-        <div className="mt-10 grid max-w-lg grid-cols-3 gap-3 text-center"><div><strong className="block text-2xl">Ghana</strong><small className="text-emerald-200">local supply</small></div><div><strong className="block text-2xl">Maize</strong><small className="text-emerald-200">tracked crops</small></div><div><strong className="block text-2xl">Cassava</strong><small className="text-emerald-200">tracked crops</small></div></div>
+        <div className="mt-10 grid max-w-lg grid-cols-3 gap-3 text-center"><div><strong className="block text-2xl">Ghana</strong><small className="text-emerald-200">local supply</small></div><div><strong className="block text-2xl">5 crops</strong><small className="text-emerald-200">tracked listings</small></div><div><strong className="block text-2xl">15 kg+</strong><small className="text-emerald-200">buyer requests</small></div></div>
       </div><div className="rounded-2xl border border-white/15 bg-white/10 p-6 backdrop-blur"><p className="text-sm font-bold text-emerald-200">A CONNECTED AGRI-MARKET</p><div className="mt-4 space-y-3">{[["01","Discover transparent district prices"],["02","Request forecast or harvested produce"],["03","Verify farm-to-batch traceability"],["04","Coordinate fulfilment with the market team"]].map(([no,text]) => <div key={no} className="flex items-center gap-4 rounded-xl bg-black/10 p-4"><strong className="text-2xl text-emerald-200">{no}</strong><span className="font-semibold">{text}</span></div>)}</div></div>
     </div></section>
     <section className="mx-auto grid max-w-7xl gap-8 px-5 py-14 md:grid-cols-[1fr_420px]">

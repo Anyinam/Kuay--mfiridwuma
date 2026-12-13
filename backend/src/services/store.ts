@@ -1,6 +1,8 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import type { HarvestBatch, Order } from "@circular/shared";
+import { allocatedQuantity, reservedQuantityForBatch } from "./orderRules.js";
 
 type RecordData = Record<string, unknown>;
 type Collection = "farmers" | "plots" | "batches" | "prices" | "orders" | "fertilizerOrders" | "agentVisits" | "advisories" | "buyers";
@@ -141,6 +143,98 @@ export function updateRecordBy<T extends object>(
     records[index] = updated;
     await save(database);
     return updated;
+  });
+}
+
+export type OrderTransitionResult =
+  | { order: Order }
+  | { error: "not_found" | "invalid_transition" | "insufficient_supply"; batchId?: string };
+
+function transitionAllowed(current: Order["fulfillmentStatus"], next: Order["fulfillmentStatus"]): boolean {
+  return (current === "Requested" && (next === "Accepted" || next === "Rejected")) ||
+    (current === "Accepted" && next === "Cancelled");
+}
+
+export function transitionOrder(
+  orderId: string,
+  nextStatus: Order["fulfillmentStatus"],
+  cancellationReason?: string
+): Promise<OrderTransitionResult> {
+  return serialized(async () => {
+    const db = await firestore();
+    if (db) {
+      return db.runTransaction(async (transaction) => {
+        const orderRef = db.collection("orders").doc(orderId);
+        const orderSnapshot = await transaction.get(orderRef);
+        if (!orderSnapshot.exists) return { error: "not_found" as const };
+
+        const order = orderSnapshot.data() as Order;
+        if (!transitionAllowed(order.fulfillmentStatus, nextStatus)) {
+          return { error: "invalid_transition" as const };
+        }
+
+        if (nextStatus === "Accepted") {
+          const batchSnapshots = await Promise.all(order.batchIds.map((batchId) =>
+            transaction.get(db.collection("batches").doc(batchId))
+          ));
+          const reservationSnapshots = await Promise.all(order.batchIds.map((batchId) =>
+            transaction.get(db.collection("orders").where("batchIds", "array-contains", batchId))
+          ));
+
+          for (let index = 0; index < order.batchIds.length; index += 1) {
+            const batchId = order.batchIds[index];
+            const batchSnapshot = batchSnapshots[index];
+            if (!batchSnapshot.exists) return { error: "insufficient_supply" as const, batchId };
+            const batch = batchSnapshot.data() as HarvestBatch;
+            const reservedOrders = reservationSnapshots[index].docs.map((document) => document.data() as Order);
+            const reservedKg = reservedQuantityForBatch(batchId, batch.weightKg, reservedOrders, orderId);
+            const requestedKg = allocatedQuantity(order, batchId, batch.weightKg);
+            if (reservedKg + requestedKg > batch.weightKg) {
+              return { error: "insufficient_supply" as const, batchId };
+            }
+          }
+        }
+
+        const updated = {
+          ...order,
+          fulfillmentStatus: nextStatus,
+          ...(nextStatus === "Cancelled" ? { cancellationReason } : {})
+        };
+        transaction.set(orderRef, updated);
+        return { order: updated };
+      });
+    }
+
+    const database = await load();
+    const orders = database.orders as unknown as Order[];
+    const order = orders.find((item) => item.id === orderId);
+    if (!order) return { error: "not_found" as const };
+    if (!transitionAllowed(order.fulfillmentStatus, nextStatus)) {
+      return { error: "invalid_transition" as const };
+    }
+
+    if (nextStatus === "Accepted") {
+      const batches = database.batches as unknown as HarvestBatch[];
+      for (const batchId of order.batchIds) {
+        const batch = batches.find((item) => item.batchId === batchId);
+        if (!batch) return { error: "insufficient_supply" as const, batchId };
+        const reservedKg = reservedQuantityForBatch(batchId, batch.weightKg, orders, orderId);
+        const requestedKg = allocatedQuantity(order, batchId, batch.weightKg);
+        if (reservedKg + requestedKg > batch.weightKg) {
+          return { error: "insufficient_supply" as const, batchId };
+        }
+      }
+    }
+
+    const updated = {
+      ...order,
+      fulfillmentStatus: nextStatus,
+      ...(nextStatus === "Cancelled" ? { cancellationReason } : {})
+    };
+    const index = orders.findIndex((item) => item.id === orderId);
+    orders[index] = updated;
+    await save(database);
+    return { order: updated };
   });
 }
 

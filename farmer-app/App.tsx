@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import type { CircularFertilizerOrder, Farmer, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
+import type { AvailabilityMode, CircularFertilizerOrder, CropType, Farmer, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
+import { SUPPORTED_CROPS } from "@circular/shared";
 import { api } from "./src/api";
 import { farmerFirebaseConfigured, observeFarmerAuth, requestPhoneCode, signOutFarmer, type PhoneChallenge } from "./src/auth";
 
@@ -46,7 +47,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [cropType, setCropType] = useState<"Maize" | "Cassava">("Maize");
+  const [cropType, setCropType] = useState<CropType>("Maize");
+  const [availabilityMode, setAvailabilityMode] = useState<AvailabilityMode>("PRE_HARVEST");
   const [weight, setWeight] = useState("");
   const [harvestDate, setHarvestDate] = useState("");
   const [acreage, setAcreage] = useState("");
@@ -139,6 +141,9 @@ export default function App() {
 
   const createListing = async () => {
     if (!farmer) return setError("Create or link your farmer profile first.");
+    if (availabilityMode === "PRE_HARVEST" && new Date(`${harvestDate}T00:00:00`) <= new Date()) {
+      return setError("A pre-harvest forecast needs a future harvest date. Choose hub-stocked for harvested produce.");
+    }
     setBusy(true); setError(""); setNotice("");
     try {
       const coordinates = polygonText.split("\n").map((line) => line.split(",").map(Number))
@@ -158,7 +163,8 @@ export default function App() {
         body: JSON.stringify({
           farmerId: farmer.id, farmPlotId: plot.id, cropType, weightKg: Number(weight),
           moistureContentPercent: 0, qualityGrade: "Local-Market",
-          status: new Date(harvestDate) > new Date() ? "Forecasted" : "Harvested"
+          status: availabilityMode === "PRE_HARVEST" ? "Forecasted" : "Harvested",
+          availabilityMode
         })
       });
       await refresh(farmer);
@@ -252,8 +258,14 @@ export default function App() {
           {farmer ? <>
             <Text>Listings are published to the buyer portal after saving.</Text>
             <View style={{ flexDirection: "row", marginTop: 12 }}>
-              {(["Maize", "Cassava"] as const).map((crop) => <Pressable key={crop} onPress={() => setCropType(crop)} style={{ backgroundColor: cropType === crop ? "#1b4332" : "#e9f5db", padding: 12, borderRadius: 8, marginRight: 8 }}><Text style={{ color: cropType === crop ? "white" : "#1b4332", fontWeight: "800" }}>{crop}</Text></Pressable>)}
+              {SUPPORTED_CROPS.map((crop) => <Pressable key={crop} onPress={() => setCropType(crop)} style={{ backgroundColor: cropType === crop ? "#1b4332" : "#e9f5db", padding: 12, borderRadius: 8, marginRight: 8, marginBottom: 8 }}><Text style={{ color: cropType === crop ? "white" : "#1b4332", fontWeight: "800" }}>{crop}</Text></Pressable>)}
             </View>
+            <Text style={{ fontWeight: "800", color: "#344e41", marginTop: 10 }}>Availability</Text>
+            {([
+              ["PRE_HARVEST", "Pre-harvest forecast"],
+              ["HUB_STOCKED", "Harvested / ready stock"]
+            ] as const).map(([mode, label]) => <Pressable key={mode} onPress={() => setAvailabilityMode(mode)} style={{ marginTop: 7, padding: 12, borderRadius: 9, backgroundColor: availabilityMode === mode ? "#dcfce7" : "white", borderWidth: 1, borderColor: "#a3b18a" }}><Text style={{ color: "#1b4332", fontWeight: "800" }}>{availabilityMode === mode ? "● " : "○ "}{label}</Text></Pressable>)}
+            {availabilityMode === "PRE_HARVEST" && <Text style={{ color: "#52665a", marginTop: 6 }}>Plan forecasts about 8–12 weeks before harvest. This listing is not a guaranteed quantity or a paid order.</Text>}
             <Field label="Quantity to offer / expected yield (kg)" value={weight} onChangeText={setWeight} keyboardType="numeric" />
             <Field label="Farm size (acres)" value={acreage} onChangeText={setAcreage} keyboardType="numeric" />
             <Field label="Expected harvest date (YYYY-MM-DD)" value={harvestDate} onChangeText={setHarvestDate} />

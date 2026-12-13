@@ -1,5 +1,6 @@
 import { Router } from "express";
 import type { Farmer, HarvestBatch, MarketPrice, Order } from "@circular/shared";
+import { SUPPORTED_CROPS } from "@circular/shared";
 import { listRecords, insertRecord, newId } from "../services/store";
 
 export const ussdRouter = Router();
@@ -25,9 +26,9 @@ ussdRouter.post("/", async (req, res) => {
     response = "CON Circular Agri-Market\n1. Daily prices\n2. Seasonal advisory\n3. Request field agent\n4. MoMo payout status";
   } else if (choices[0] === "1") {
     if (choices.length === 1) {
-      response = "CON Select crop\n1. Maize\n2. Cassava";
+      response = `CON Select crop\n${SUPPORTED_CROPS.map((crop, index) => `${index + 1}. ${crop}`).join("\n")}`;
     } else {
-      const cropType = choices[1] === "1" ? "Maize" : choices[1] === "2" ? "Cassava" : undefined;
+      const cropType = SUPPORTED_CROPS[Number(choices[1]) - 1];
       if (!cropType) response = "END Invalid crop selection.";
       else {
         const prices = await listRecords<MarketPrice & { id: string }>("prices");

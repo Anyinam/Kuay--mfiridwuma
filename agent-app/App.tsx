@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
-import type { Farmer, FarmPlot, HarvestBatch } from "@circular/shared";
+import type { CropType, Farmer, FarmPlot, HarvestBatch } from "@circular/shared";
+import { SUPPORTED_CROPS } from "@circular/shared";
 import { api, ApiError } from "./src/api";
 import { agentFirebaseConfigured, observeAgentAuth, signInAgent, signOutAgent, updateAgentPassword, type AgentUser } from "./src/auth";
 import { useOfflineSync } from "./src/hooks/useOfflineSync";
@@ -133,11 +134,11 @@ export default function App() {
       batchId: `CAM-${Date.now().toString(36).toUpperCase()}`,
       farmerId: selectedFarmer, farmPlotId: selectedPlot,
       verifiedByAgentId: "field-agent",
-      cropType: batchForm.cropType as HarvestBatch["cropType"],
+      cropType: batchForm.cropType as CropType,
       weightKg: Number(batchForm.weightKg),
       moistureContentPercent: Number(batchForm.moistureContentPercent),
       qualityGrade: batchForm.qualityGrade as HarvestBatch["qualityGrade"],
-      status: "Harvested", timestamp: new Date().toISOString()
+      status: "Harvested", availabilityMode: "HUB_STOCKED", timestamp: new Date().toISOString()
     };
     await submit("/batches", batch, () => setBatches((current) => [batch, ...current]));
   };
@@ -240,7 +241,7 @@ export default function App() {
         <Text style={{ marginTop: 12, fontWeight: "800" }}>Farmer</Text>
         {farmers.map((farmer) => <Pressable key={farmer.id} onPress={() => setSelectedFarmer(farmer.id)} style={{ padding: 10, borderRadius: 8, marginTop: 6, backgroundColor: selectedFarmer === farmer.id ? "#1b4332" : "white" }}><Text style={{ color: selectedFarmer === farmer.id ? "white" : "#1b4332" }}>{farmer.fullName} · {farmer.phoneNumber}</Text></Pressable>)}
         {activeFarmer ? <>
-          <Text style={{ marginTop: 12, fontWeight: "800" }}>Crop</Text><Option value={plotForm.cropType} options={["Maize", "Cassava"]} onChange={(value) => setPlotForm((current) => ({ ...current, cropType: value }))} />
+          <Text style={{ marginTop: 12, fontWeight: "800" }}>Crop</Text><Option value={plotForm.cropType} options={[...SUPPORTED_CROPS]} onChange={(value) => setPlotForm((current) => ({ ...current, cropType: value }))} />
           <Field label="Farm size (acres)" value={plotForm.acreage} onChangeText={(value) => setPlotForm({ ...plotForm, acreage: value })} />
           <Field label="Planting date (YYYY-MM-DD)" value={plotForm.plantingDate} onChangeText={(value) => setPlotForm({ ...plotForm, plantingDate: value })} />
           <Field label="Expected harvest date (YYYY-MM-DD)" value={plotForm.expectedHarvestDate} onChangeText={(value) => setPlotForm({ ...plotForm, expectedHarvestDate: value })} />
@@ -254,7 +255,7 @@ export default function App() {
         <Text style={{ marginTop: 12, fontWeight: "800" }}>Farmer</Text>
         {farmers.map((farmer) => <Pressable key={farmer.id} onPress={() => { setSelectedFarmer(farmer.id); setSelectedPlot(""); }} style={{ padding: 10, borderRadius: 8, marginTop: 6, backgroundColor: selectedFarmer === farmer.id ? "#1b4332" : "white" }}><Text style={{ color: selectedFarmer === farmer.id ? "white" : "#1b4332" }}>{farmer.fullName} · {farmer.phoneNumber}</Text></Pressable>)}
         {activeFarmer && <><Text style={{ marginTop: 12, fontWeight: "800" }}>Farm plot</Text>{relevantPlots.map((plot) => <Pressable key={plot.id} onPress={() => setSelectedPlot(plot.id)} style={{ padding: 10, borderRadius: 8, marginTop: 6, backgroundColor: selectedPlot === plot.id ? "#1b4332" : "white" }}><Text style={{ color: selectedPlot === plot.id ? "white" : "#1b4332" }}>{plot.cropType} · {plot.acreage} acres · harvest {plot.expectedHarvestDate}</Text></Pressable>)}</>}
-        <Text style={{ marginTop: 12, fontWeight: "800" }}>Crop</Text><Option value={batchForm.cropType} options={["Maize", "Cassava"]} onChange={(value) => setBatchForm((current) => ({ ...current, cropType: value }))} />
+        <Text style={{ marginTop: 12, fontWeight: "800" }}>Crop</Text><Option value={batchForm.cropType} options={[...SUPPORTED_CROPS]} onChange={(value) => setBatchForm((current) => ({ ...current, cropType: value }))} />
         <Field label="Weight (kg)" value={batchForm.weightKg} onChangeText={(value) => setBatchForm({ ...batchForm, weightKg: value })} />
         <Field label="Moisture content (%)" value={batchForm.moistureContentPercent} onChangeText={(value) => setBatchForm({ ...batchForm, moistureContentPercent: value })} />
         <Text style={{ marginTop: 12, fontWeight: "800" }}>Quality grade</Text><Option value={batchForm.qualityGrade} options={["Export-Grade", "Processing-Grade", "Local-Market"]} onChange={(value) => setBatchForm((current) => ({ ...current, qualityGrade: value }))} />

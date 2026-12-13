@@ -8,5 +8,5 @@ export const GHANA_DISTRICTS = [
   "Ho", "Adenta", "Ejisu", "Kumasi", "Tamale", "Koforidua"
 ] as const;
 
-export const SUPPORTED_CROPS = ["Maize", "Cassava"] as const;
+export const SUPPORTED_CROPS = ["Maize", "Cassava", "Soybeans", "Tomatoes", "Peppers"] as const;
 export const SUPPORTED_LANGUAGES = ["twi", "ewe", "ga", "hausa", "en"] as const;

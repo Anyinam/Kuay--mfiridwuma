@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { SUPPORTED_CROPS } from "./constants";
 
 export const gpsPointSchema = z.object({ lat: z.number(), lng: z.number() });
 
@@ -20,7 +21,7 @@ export const farmerSchema = z.object({
 export const farmPlotSchema = z.object({
   id: z.string(),
   farmerId: z.string(),
-  cropType: z.enum(["Maize", "Cassava"]),
+  cropType: z.enum(SUPPORTED_CROPS),
   acreage: z.number().positive(),
   gpsCoordinates: z.array(gpsPointSchema).min(3),
   plantingDate: z.string(),
@@ -34,7 +35,8 @@ export const harvestBatchSchema = z.object({
   farmerId: z.string(),
   farmPlotId: z.string(),
   verifiedByAgentId: z.string().optional(),
-  cropType: z.enum(["Maize", "Cassava"]),
+  cropType: z.enum(SUPPORTED_CROPS),
+  availabilityMode: z.enum(["PRE_HARVEST", "HUB_STOCKED"]).optional(),
   weightKg: z.number().positive(),
   moistureContentPercent: z.number().min(0).max(100),
   qualityGrade: z.enum(["Export-Grade", "Processing-Grade", "Local-Market"]),

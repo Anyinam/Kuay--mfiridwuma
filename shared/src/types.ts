@@ -1,6 +1,9 @@
 export type Language = "twi" | "ewe" | "ga" | "hausa" | "en";
 export type MomoNetwork = "MTN" | "Telecel" | "AT";
-export type CropType = "Maize" | "Cassava";
+export type CropType = "Maize" | "Cassava" | "Soybeans" | "Tomatoes" | "Peppers";
+export type AvailabilityMode = "PRE_HARVEST" | "HUB_STOCKED";
+export type FulfillmentOption = "CITY_HUB_PICKUP" | "DOORSTEP_DELIVERY" | "DIRECT_TO_BUYER";
+export type BuyerTier = "SMALL_ORDER" | "MANUAL_REVIEW" | "COMMERCIAL";
 
 export interface GpsPoint {
   lat: number;
@@ -45,7 +48,15 @@ export interface HarvestBatch {
   moistureContentPercent: number;
   qualityGrade: "Export-Grade" | "Processing-Grade" | "Local-Market";
   status: "Forecasted" | "Harvested" | "In-Transit" | "Delivered" | "Processed";
+  availabilityMode?: AvailabilityMode;
+  availableKg?: number;
+  reservedKg?: number;
   timestamp: string;
+}
+
+export interface OrderAllocation {
+  batchId: string;
+  quantityKg: number;
 }
 
 export interface Order {
@@ -56,8 +67,17 @@ export interface Order {
   pricePerKgGHS: number;
   commissionRate: number;
   totalAmountGHS: number;
+  allocations?: OrderAllocation[];
+  quantityKg?: number;
+  buyerTier?: BuyerTier;
+  manualReviewRequired?: boolean;
+  fulfillmentOption?: FulfillmentOption;
+  deliveryZone?: string;
+  preHarvestTermsAcceptedAt?: string;
+  preHarvestTermsVersion?: string;
+  cancellationReason?: string;
   paymentStatus: "Pending" | "Escrow" | "Settled";
-  fulfillmentStatus: "Requested" | "Accepted" | "Rejected";
+  fulfillmentStatus: "Requested" | "Accepted" | "Rejected" | "Cancelled";
   deliveryStatus: "Preparing" | "In-Transit" | "Delivered";
 }
 
