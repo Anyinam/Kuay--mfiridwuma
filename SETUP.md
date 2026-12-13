@@ -10,10 +10,59 @@
 
 Enable **Email/Password** and **Phone** providers in Firebase Authentication. Add the buyer portal domain to Firebase's authorized domains. Phone authentication uses reCAPTCHA on web and native Firebase Auth on Android/iOS.
 
-1. Copy the root `.env.example` to `.env`. Fill the Firebase web app values from Firebase Project settings. Keep the API URLs pointed at the API's public origin; for local Docker they are `http://localhost:4000`.
-2. Copy `backend/.env.example` to `backend/.env`. Set `FIREBASE_PROJECT_ID`, `FIREBASE_CLIENT_EMAIL`, and `FIREBASE_PRIVATE_KEY` from a Firebase service account. For `FIREBASE_PRIVATE_KEY`, preserve newlines as `\n`. Configure `CORS_ORIGINS` for the actual buyer, farmer, and agent web origins.
-3. Set `BOOTSTRAP_ADMIN_EMAIL` to the operator's verified buyer-portal email and `BOOTSTRAP_ADMIN_TOKEN` to a long, unique secret. These backend-only values authorize the first administrator setup; never expose or commit them.
-4. For Android/iOS native builds, place Firebase's `google-services.json` in both `farmer-app/` and `agent-app/`, and `GoogleService-Info.plist` in each app's native project configuration. These files are not needed for the browser builds. The native apps use React Native Firebase and require an Expo development build; Expo Go does not include these native modules.
+### 1. Get the Firebase web configuration
+
+In Firebase Console, open **Project settings > Your apps**, create or select a web app, and copy:
+
+- `apiKey` -> `NEXT_PUBLIC_FIREBASE_API_KEY` and `EXPO_PUBLIC_FIREBASE_API_KEY`
+- `authDomain` -> `NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN` and `EXPO_PUBLIC_FIREBASE_AUTH_DOMAIN`
+- `projectId` -> `NEXT_PUBLIC_FIREBASE_PROJECT_ID`, `EXPO_PUBLIC_FIREBASE_PROJECT_ID`, and the backend `FIREBASE_PROJECT_ID`
+- `appId` -> `NEXT_PUBLIC_FIREBASE_APP_ID` and `EXPO_PUBLIC_FIREBASE_APP_ID`
+
+### 2. Configure local app and Docker environment files
+
+```bash
+cp -n .env.example .env
+cp -n backend/.env.example backend/.env
+cp -n buyer-web-app/.env.example buyer-web-app/.env.local
+cp -n farmer-app/.env.example farmer-app/.env.local
+cp -n agent-app/.env.example agent-app/.env.local
+```
+
+Fill the Firebase web values in `.env`, `buyer-web-app/.env.local`, `farmer-app/.env.local`, and `agent-app/.env.local`. For local browser development, keep `...API_BASE_URL=http://localhost:4000`. For phone/network or production deployment, replace it with the publicly reachable HTTPS API origin.
+
+The root `.env` is for Docker build arguments. The `.env.local` files are for direct Next.js and Expo development. Expo and Next.js bundle values prefixed with `EXPO_PUBLIC_` or `NEXT_PUBLIC_` into the client, so never place service-account credentials or bootstrap secrets in them.
+
+### 3. Configure the backend
+
+Edit `backend/.env` and set:
+
+- `PORT=4000`
+- `STORAGE_DRIVER=json` for local development, or `firestore` for multi-instance/production storage
+- `DATA_FILE=./data/store.json` for local development; Docker overrides this with `/data/store.json`
+- `CORS_ORIGINS` as a comma-separated list containing the exact origins used by the buyer, farmer, and agent apps
+- `FIREBASE_PROJECT_ID` to the Firebase project ID
+- `FIREBASE_CLIENT_EMAIL` and `FIREBASE_PRIVATE_KEY` from a Firebase service-account JSON key
+- `BOOTSTRAP_ADMIN_EMAIL` to the verified operator email used in the buyer portal
+- `BOOTSTRAP_ADMIN_TOKEN` to a long random secret used only for the first administrator setup
+
+For the service-account private key, copy the JSON `private_key` value into `FIREBASE_PRIVATE_KEY` with the `\n` sequences preserved in a quoted value, for example:
+
+```dotenv
+FIREBASE_PRIVATE_KEY="-----BEGIN PRIVATE KEY-----\nYOUR_KEY_BODY\n-----END PRIVATE KEY-----\n"
+```
+
+Do not wrap the key in extra quotes, expose it in a client app, or commit `backend/.env`. `MOMO_*`, `AFRICAS_TALKING_*`, and `HUBTEL_*` are reserved adapter settings and may remain blank until those integrations are implemented/configured. This MVP does not yet process real payments or telecom provider calls.
+
+Generate the bootstrap token with a password manager or, locally, with:
+
+```bash
+openssl rand -base64 48
+```
+
+### 4. Native Firebase configuration
+
+For Android/iOS native builds, place Firebase's `google-services.json` in both `farmer-app/` and `agent-app/`, and `GoogleService-Info.plist` in each app's native project configuration. These files are not needed for the browser builds. The native apps use React Native Firebase and require an Expo development build; Expo Go does not include these native modules.
 
 Firebase Auth custom claims are assigned by the backend. Buyers register with email/password and must verify their email. Farmers verify their phone by SMS OTP; an existing field-agent farmer profile is linked by its verified phone number. Administrators create agent accounts in the protected **Agents** workspace and give each agent the one-time password shown at creation. Agents must replace it at first sign-in.
 
