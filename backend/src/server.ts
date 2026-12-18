@@ -8,7 +8,7 @@ import { apiRouter } from "./routes/api";
 import { authRouter } from "./routes/auth";
 
 const app = express();
-const allowedOrigins = (process.env.CORS_ORIGINS || "http://localhost:3000,http://localhost:8081,http://localhost:8082,http://127.0.0.1:3000,http://127.0.0.1:8081,http://127.0.0.1:8082")
+const allowedOrigins = (process.env.CORS_ORIGINS || "http://localhost:3000,http://localhost:3001,http://localhost:8081,http://localhost:8082,http://127.0.0.1:3000,http://127.0.0.1:3001,http://127.0.0.1:8081,http://127.0.0.1:8082")
   .split(",").map((origin) => origin.trim()).filter(Boolean);
 app.use(cors({
   origin: (origin, callback) => {

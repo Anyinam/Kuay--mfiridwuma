@@ -88,14 +88,15 @@ export function recordAdminBootstrap(record: { id: string; uid: string; createdA
       return db.runTransaction(async (transaction) => {
         const reference = db.collection("system").doc(record.id);
         const existing = await transaction.get(reference);
-        if (existing.exists) return false;
+        if (existing.exists) return existing.data()?.uid === record.uid;
         transaction.create(reference, record);
         return true;
       });
     }
 
     const database = await load();
-    if (database.system.some((setting) => setting.id === record.id)) return false;
+    const existing = database.system.find((setting) => setting.id === record.id);
+    if (existing) return existing.uid === record.uid;
     database.system.push(record);
     await save(database);
     return true;

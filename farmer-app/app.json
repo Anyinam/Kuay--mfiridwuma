@@ -3,6 +3,6 @@
     "name": "Circular Farmer",
     "slug": "circular-farmer",
     "orientation": "portrait",
-    "plugins": ["@react-native-firebase/app"]
+    "plugins": ["@react-native-firebase/app", "@react-native-firebase/app-check"]
   }
 }

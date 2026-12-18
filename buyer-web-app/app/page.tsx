@@ -3,16 +3,16 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { User } from "firebase/auth";
 import type { Farmer, FarmPlot, FulfillmentOption, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
-import { SUPPORTED_CROPS } from "@circular/shared";
 import { api } from "../lib/api";
 import { firebaseConfigured, getFirebaseAuth } from "../lib/firebase";
 
 type PublicFarmer = Omit<Farmer, "phoneNumber" | "momoNumber" | "authUid" | "registeredByAgentId">;
 type Listing = HarvestBatch & { farmer?: PublicFarmer; plot?: FarmPlot; price?: MarketPrice };
-type View = "Marketplace" | "Orders" | "Operations" | "Prices" | "Advisories" | "Agents";
+type View = "Marketplace" | "Orders";
 type AuthMode = "login" | "register";
 
 const fieldClass = "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-slate-900 focus:border-green-700 focus:outline-none focus:ring-2 focus:ring-green-100";
+const ADMIN_CONSOLE_URL = process.env.NEXT_PUBLIC_ADMIN_CONSOLE_URL || "http://localhost:3001";
 
 export default function Page() {
   const [user, setUser] = useState<User | null>(null);
@@ -27,8 +27,6 @@ export default function Page() {
   const [farmers, setFarmers] = useState<PublicFarmer[]>([]);
   const [plots, setPlots] = useState<FarmPlot[]>([]);
   const [orders, setOrders] = useState<(Order & { buyerName?: string; createdAt?: string })[]>([]);
-  const [agents, setAgents] = useState<{ uid: string; email?: string; displayName?: string; disabled: boolean; createdAt?: string }[]>([]);
-  const [createdAgent, setCreatedAgent] = useState<{ email: string; temporaryPassword: string } | null>(null);
   const [selected, setSelected] = useState<Listing | null>(null);
   const [orderListing, setOrderListing] = useState<Listing | null>(null);
   const [orderForm, setOrderForm] = useState({ quantityKg: "15", fulfillmentOption: "CITY_HUB_PICKUP" as FulfillmentOption, deliveryZone: "", preHarvestTermsAccepted: false });
@@ -36,12 +34,6 @@ export default function Page() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
-  const [priceForm, setPriceForm] = useState({ cropType: "Maize", district: "", farmGatePriceGHS: "", marketPriceGHS: "" });
-  const [advisoryForm, setAdvisoryForm] = useState({
-    region: "Volta", district: "", language: "en", title: "", message: "", severity: "Info",
-    validFrom: new Date().toISOString().slice(0, 10), validUntil: "", published: true
-  });
-  const [agentForm, setAgentForm] = useState({ displayName: "", email: "" });
   const [buyerProfileForm, setBuyerProfileForm] = useState({ displayName: "" });
 
   const reloadPublic = useCallback(async () => {
@@ -57,7 +49,7 @@ export default function Page() {
     }
   }, []);
 
-  const loadWorkspace = useCallback(async (currentRole: string, requestedView: View = view) => {
+  const loadWorkspace = useCallback(async (requestedView: View = view) => {
     setLoading(true);
     setError("");
     try {
@@ -67,7 +59,7 @@ export default function Page() {
       ]);
       setPrices(priceRows);
       setAdvisories(advisoryRows);
-      if (currentRole === "buyer" && (requestedView === "Marketplace" || requestedView === "Orders")) {
+      if (requestedView === "Marketplace" || requestedView === "Orders") {
         const [batchRows, farmerRows, plotRows, orderRows] = await Promise.all([
           api<HarvestBatch[]>("/batches"),
           api<PublicFarmer[]>("/farmers?public=true"),
@@ -78,10 +70,6 @@ export default function Page() {
         setFarmers(farmerRows);
         setPlots(plotRows);
         setOrders(orderRows);
-      }
-      if (currentRole === "admin") {
-        if (requestedView === "Operations") setOrders(await api("/orders?all=true"));
-        if (requestedView === "Agents") setAgents(await api("/auth/agents"));
       }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not load workspace data.");
@@ -107,9 +95,7 @@ export default function Page() {
           const result = await nextUser.getIdTokenResult(true);
           const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
           setRole(currentRole);
-          if (currentRole === "buyer" || currentRole === "admin") {
-            await loadWorkspace(currentRole);
-          }
+          if (currentRole === "buyer") await loadWorkspace();
         } catch (authError) {
           setError(authError instanceof Error ? authError.message : "Could not read account permissions.");
         } finally { setAuthReady(true); }
@@ -152,7 +138,8 @@ export default function Page() {
         const result = await credential.user.getIdTokenResult(true);
         const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
         setRole(currentRole);
-        if (currentRole) await loadWorkspace(currentRole);
+        if (currentRole === "buyer") await loadWorkspace();
+        else if (currentRole === "admin") setNotice("Administrator accounts must sign in through the separate Admin Console.");
         else setNotice("Signed in. Complete your buyer profile to continue.");
       }
     } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not authenticate."); }
@@ -169,7 +156,8 @@ export default function Page() {
       const result = await refreshed.getIdTokenResult(true);
       const currentRole = typeof result.claims.role === "string" ? result.claims.role : null;
       setUser(refreshed); setRole(currentRole);
-      if (currentRole) await loadWorkspace(currentRole);
+      if (currentRole === "buyer") await loadWorkspace();
+      else if (currentRole === "admin") setNotice("Administrator accounts must sign in through the separate Admin Console.");
       else setNotice("Email verified. You can now finish buyer registration.");
     } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not verify email."); }
   }
@@ -184,7 +172,7 @@ export default function Page() {
       const token = await currentUser.getIdTokenResult(true);
       setRole(String(token.claims.role));
       setBuyerProfileForm({ displayName: form.displayName });
-      await loadWorkspace("buyer", "Marketplace");
+      await loadWorkspace("Marketplace");
       setNotice("Buyer account ready.");
     } catch (authError) { setError(authError instanceof Error ? authError.message : "Could not complete buyer registration."); }
     finally { setAuthBusy(false); }
@@ -195,9 +183,9 @@ export default function Page() {
     setUser(null); setRole(null); setView("Marketplace"); setNotice(""); setError("");
   }
 
-  function selectView(next: View, currentRole: string) {
+  function selectView(next: View) {
     setView(next);
-    void loadWorkspace(currentRole, next);
+    void loadWorkspace(next);
   }
 
   function openOrderForm(item: Listing) {
@@ -233,66 +221,9 @@ export default function Page() {
       });
       setOrderListing(null);
       setNotice(`Request ${order.id} sent for ${order.quantityKg} kg. No payment was collected; the team must review and confirm it.`);
-      await loadWorkspace("buyer", "Orders");
+      await loadWorkspace("Orders");
       setView("Orders");
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not request supply."); }
-  }
-
-  async function savePrice(event: React.FormEvent) {
-    event.preventDefault(); setError(""); setNotice("");
-    try {
-      await api("/market/prices", {
-        method: "PUT",
-        body: JSON.stringify({ ...priceForm, farmGatePriceGHS: Number(priceForm.farmGatePriceGHS), marketPriceGHS: Number(priceForm.marketPriceGHS) })
-      });
-      setNotice("District price published and available to signed-in buyers and farmers.");
-      await loadWorkspace("admin", "Prices");
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not publish price."); }
-  }
-
-  async function saveAdvisory(event: React.FormEvent) {
-    event.preventDefault(); setError(""); setNotice("");
-    try {
-      await api("/advisories", {
-        method: "PUT",
-        body: JSON.stringify({ ...advisoryForm, validFrom: new Date(`${advisoryForm.validFrom}T00:00:00`).toISOString(), validUntil: new Date(`${advisoryForm.validUntil}T23:59:59`).toISOString() })
-      });
-      setNotice("Advisory published to the public updates feed.");
-      await loadWorkspace("admin", "Advisories");
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not publish advisory."); }
-  }
-
-  async function setOrderFulfillment(orderId: string, fulfillmentStatus: "Accepted" | "Rejected" | "Cancelled", cancellationReason?: string) {
-    setError(""); setNotice("");
-    try {
-      await api(`/orders/${encodeURIComponent(orderId)}/fulfillment`, { method: "PATCH", body: JSON.stringify({ fulfillmentStatus, cancellationReason }) });
-      setNotice(fulfillmentStatus === "Accepted"
-        ? "Order accepted and quantity reserved. Payment is not collected in this pilot."
-        : fulfillmentStatus === "Cancelled"
-          ? "Accepted order cancelled and its quantity released."
-          : `Order ${fulfillmentStatus.toLowerCase()}.`);
-      await loadWorkspace("admin", "Operations");
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not update order."); }
-  }
-
-  async function createAgent(event: React.FormEvent) {
-    event.preventDefault(); setError(""); setNotice(""); setCreatedAgent(null);
-    try {
-      const result = await api<{ email: string; temporaryPassword: string }>("/auth/agents", { method: "POST", body: JSON.stringify(agentForm) });
-      setCreatedAgent(result);
-      setAgentForm({ displayName: "", email: "" });
-      setAgents(await api("/auth/agents"));
-      setNotice("Agent created. Copy the temporary password now; it is shown only once.");
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not create agent."); }
-  }
-
-  async function disableAgent(uid: string) {
-    setError(""); setNotice("");
-    try {
-      await api(`/auth/agents/${encodeURIComponent(uid)}/disable`, { method: "POST" });
-      setAgents(await api("/auth/agents"));
-      setNotice("Agent access disabled.");
-    } catch (requestError) { setError(requestError instanceof Error ? requestError.message : "Could not disable agent."); }
   }
 
   const chosen = selected;
@@ -303,7 +234,7 @@ export default function Page() {
     <main className="min-h-screen bg-[#f7faf7] text-slate-800">
       <header className="border-b border-emerald-100 bg-white">
         <div className="mx-auto flex max-w-7xl items-center justify-between px-5 py-4">
-          <a href="#" className="flex items-center gap-3" onClick={(event) => { event.preventDefault(); if (role) selectView("Marketplace", role); else setView("Marketplace"); }}>
+          <a href="#" className="flex items-center gap-3" onClick={(event) => { event.preventDefault(); if (role === "buyer") selectView("Marketplace"); else setView("Marketplace"); }}>
             <span className="grid h-11 w-11 place-items-center rounded-xl bg-emerald-700 text-2xl text-white">⌂</span>
             <span><strong className="block text-lg leading-tight text-emerald-950">Circular Market</strong><small className="text-slate-500">Ghana · Farm to market</small></span>
           </a>
@@ -332,59 +263,24 @@ export default function Page() {
         </form>
       </div>}
 
-      {role === "buyer" && <DashboardHeader view={view} setView={(next) => selectView(next, "buyer")} views={["Marketplace", "Orders"]} user={user} onSignOut={signOut} />}
-      {role === "admin" && <DashboardHeader view={view} setView={(next) => { setView(next); void loadWorkspace("admin", next); }} views={["Operations", "Prices", "Advisories", "Agents", "Marketplace"]} user={user} onSignOut={signOut} />}
+      {role === "admin" && <section className="mx-auto max-w-xl px-5 py-16">
+        <div className="rounded-2xl bg-white p-8 shadow-sm"><p className="font-bold text-amber-800">ADMINISTRATOR ACCOUNT</p><h1 className="mt-2 text-2xl font-black">Use the separate Admin Console</h1><p className="mt-3 text-slate-600">Administrator tools are not available in the buyer portal. Sign in at the dedicated console instead.</p><div className="mt-5 flex flex-wrap gap-3"><a href={ADMIN_CONSOLE_URL} className="rounded-lg bg-emerald-700 px-5 py-3 font-bold text-white">Open Admin Console</a><button onClick={() => void signOut()} className="rounded-lg border px-5 py-3 font-bold">Sign out</button></div></div>
+      </section>}
 
-      {role && <div className="mx-auto max-w-7xl px-5 pb-12">
+      {role === "buyer" && <DashboardHeader view={view} setView={selectView} views={["Marketplace", "Orders"]} user={user} onSignOut={signOut} />}
+
+      {role === "buyer" && <div className="mx-auto max-w-7xl px-5 pb-12">
         {loading && <p className="py-10 text-slate-600">Loading your workspace…</p>}
-        {!loading && view === "Marketplace" && (role === "buyer" || role === "admin") && <section className="py-6">
+        {!loading && view === "Marketplace" && <section className="py-6">
           <div className="mb-6 rounded-2xl bg-emerald-950 p-7 text-white"><h1 className="text-3xl font-black">Verified Ghanaian supply</h1><p className="mt-2 text-emerald-100">Live forecasts and harvested produce backed by farm-level traceability.</p></div>
           <div className="overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[850px] text-left"><thead className="bg-emerald-50"><tr>{["Crop / batch", "District", "Available", "Availability", "Grade", "Market price", "Actions"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
-          {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{(item.availableKg ?? item.weightKg).toLocaleString()} kg</td><td className="p-3">{item.availabilityMode === "PRE_HARVEST" || item.status === "Forecasted" ? `Pre-harvest · expected ${item.plot?.expectedHarvestDate || "date not recorded"}` : "Hub stock"}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button>{role === "buyer" && <button onClick={() => openOrderForm(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button>}</td></tr>)}
+          {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{(item.availableKg ?? item.weightKg).toLocaleString()} kg</td><td className="p-3">{item.availabilityMode === "PRE_HARVEST" || item.status === "Forecasted" ? `Pre-harvest · expected ${item.plot?.expectedHarvestDate || "date not recorded"}` : "Hub stock"}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button><button onClick={() => openOrderForm(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button></td></tr>)}
           </tbody></table>{!listings.length && <p className="p-8 text-slate-500">No live supply listings yet. New agent-verified and farmer forecasts appear here automatically.</p>}</div>
         </section>}
         {!loading && view === "Orders" && role === "buyer" && <section className="py-6"><h2 className="text-2xl font-black">My order requests</h2>
           <div className="mt-4 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[750px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Batch", "Quantity", "Tier", "Reference total", "Fulfillment", "Status", "Payment"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
             {orders.map((order) => <tr key={order.id} className="border-t"><td className="p-3">{order.id}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{(order.quantityKg ?? order.totalWeightKg).toLocaleString()} kg</td><td className="p-3">{order.buyerTier || "Legacy"}{order.manualReviewRequired ? " · team review" : ""}</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentOption || "Not specified"}</td><td className="p-3">{order.fulfillmentStatus}{order.preHarvestTermsAcceptedAt ? " · conditional forecast" : ""}</td><td className="p-3">{order.paymentStatus} · not collected</td></tr>)}
           </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No order requests yet.</p>}</div></section>}
-        {!loading && view === "Operations" && role === "admin" && <section className="py-6">
-          <h2 className="text-2xl font-black">Business operations</h2><p className="mt-1 text-slate-600">Manage buyer requests, visit requests, and supply status.</p>
-          <h3 className="mt-6 text-xl font-bold">Buyer fulfillment requests</h3><div className="mt-3 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[800px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Buyer", "Batches", "Quantity / tier", "Total", "Status", "Action"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
-            {orders.map((order) => <tr className="border-t" key={order.id}><td className="p-3">{order.id}</td><td className="p-3">{order.buyerName || order.buyerId}</td><td className="p-3">{order.batchIds.join(", ")}</td><td className="p-3">{order.quantityKg ?? order.totalWeightKg} kg · {order.buyerTier || "Legacy"}{order.manualReviewRequired && <strong className="block text-amber-800">Manual review</strong>}{order.preHarvestTermsAcceptedAt && <strong className="block text-amber-800">Conditional forecast</strong>}</td><td className="p-3">GHS {order.totalAmountGHS.toFixed(2)}</td><td className="p-3">{order.fulfillmentStatus} · {order.fulfillmentOption || "—"}{order.deliveryZone ? ` (${order.deliveryZone})` : ""}</td><td className="p-3">{order.fulfillmentStatus === "Requested" && <><button onClick={() => void setOrderFulfillment(order.id, "Accepted")} className="rounded bg-emerald-700 px-3 py-2 font-bold text-white">{order.preHarvestTermsAcceptedAt ? "Accept provisional request" : "Accept & reserve"}</button><button onClick={() => void setOrderFulfillment(order.id, "Rejected")} className="ml-2 rounded border border-red-400 px-3 py-2 font-bold text-red-700">Reject</button></>}{order.fulfillmentStatus === "Accepted" && <button onClick={() => { const reason = window.prompt("Why is this accepted order being cancelled?"); if (reason?.trim()) void setOrderFulfillment(order.id, "Cancelled", reason); }} className="rounded border border-red-400 px-3 py-2 font-bold text-red-700">Cancel & release stock</button>}</td></tr>)}
-          </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No buyer requests.</p>}</div>
-        </section>}
-        {!loading && view === "Prices" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
-          <form onSubmit={savePrice} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish crop prices</h2><p className="mt-2 text-sm text-slate-600">Published market prices appear to signed-in buyers and farmers and drive buyer quote calculations.</p>
-            <label className="mt-4 block text-sm font-bold">Crop<select className={fieldClass} value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })}>{SUPPORTED_CROPS.map((crop) => <option key={crop}>{crop}</option>)}</select></label>
-            <label className="mt-3 block text-sm font-bold">District<input className={fieldClass} value={priceForm.district} onChange={(event) => setPriceForm({ ...priceForm, district: event.target.value })} required /></label>
-            <label className="mt-3 block text-sm font-bold">Farm-gate price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.farmGatePriceGHS} onChange={(event) => setPriceForm({ ...priceForm, farmGatePriceGHS: event.target.value })} required /></label>
-            <label className="mt-3 block text-sm font-bold">Buyer market price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.marketPriceGHS} onChange={(event) => setPriceForm({ ...priceForm, marketPriceGHS: event.target.value })} required /></label>
-            <button className="mt-5 rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">Publish price</button>
-          </form>
-          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Published price list</h2>{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="mt-3 rounded-lg border p-3"><strong>{price.cropType} · {price.district}</strong><p>Farm gate GHS {price.farmGatePriceGHS.toFixed(2)} /kg · Market GHS {price.marketPriceGHS.toFixed(2)} /kg</p><small>Updated {new Date(price.updatedAt).toLocaleString()}</small></article>)}</div>
-        </section>}
-        {!loading && view === "Advisories" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
-          <form onSubmit={saveAdvisory} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish weather / seasonal update</h2><p className="mt-2 text-sm text-slate-600">Published advisories automatically appear on the public landing page and farmer app feed.</p>
-            <label className="mt-3 block text-sm font-bold">Region<input className={fieldClass} value={advisoryForm.region} onChange={(event) => setAdvisoryForm({ ...advisoryForm, region: event.target.value })} required /></label>
-            <label className="mt-3 block text-sm font-bold">District (optional)<input className={fieldClass} value={advisoryForm.district} onChange={(event) => setAdvisoryForm({ ...advisoryForm, district: event.target.value })} /></label>
-            <label className="mt-3 block text-sm font-bold">Language<select className={fieldClass} value={advisoryForm.language} onChange={(event) => setAdvisoryForm({ ...advisoryForm, language: event.target.value })}>{["en","twi","ewe","ga","hausa"].map((lang) => <option key={lang}>{lang}</option>)}</select></label>
-            <label className="mt-3 block text-sm font-bold">Title<input className={fieldClass} value={advisoryForm.title} onChange={(event) => setAdvisoryForm({ ...advisoryForm, title: event.target.value })} required /></label>
-            <label className="mt-3 block text-sm font-bold">Message<textarea className={fieldClass} rows={4} value={advisoryForm.message} onChange={(event) => setAdvisoryForm({ ...advisoryForm, message: event.target.value })} required /></label>
-            <label className="mt-3 block text-sm font-bold">Severity<select className={fieldClass} value={advisoryForm.severity} onChange={(event) => setAdvisoryForm({ ...advisoryForm, severity: event.target.value })}>{["Info","Watch","Warning"].map((value) => <option key={value}>{value}</option>)}</select></label>
-            <div className="mt-3 grid grid-cols-2 gap-3"><label className="text-sm font-bold">Valid from<input className={fieldClass} type="date" value={advisoryForm.validFrom} onChange={(event) => setAdvisoryForm({ ...advisoryForm, validFrom: event.target.value })} required /></label><label className="text-sm font-bold">Valid until<input className={fieldClass} type="date" value={advisoryForm.validUntil} onChange={(event) => setAdvisoryForm({ ...advisoryForm, validUntil: event.target.value })} required /></label></div>
-            <button className="mt-5 rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">Publish advisory</button>
-          </form>
-          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Current advisories</h2>{advisories.map((item) => <article key={item.id} className="mt-3 rounded-lg border p-3"><strong>{item.title}</strong><p>{item.region}{item.district ? ` · ${item.district}` : ""} · {item.language} · {item.severity}</p><p>{item.message}</p><small>Until {new Date(item.validUntil).toLocaleDateString()}</small></article>)}</div>
-        </section>}
-        {!loading && view === "Agents" && role === "admin" && <section className="grid gap-6 py-6 md:grid-cols-2">
-          <form onSubmit={createAgent} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Issue field-agent account</h2><p className="mt-2 text-sm text-slate-600">Agent gets a unique email and one-time password, and must choose a new password on first login.</p>
-            <label className="mt-4 block text-sm font-bold">Agent name<input className={fieldClass} value={agentForm.displayName} onChange={(event) => setAgentForm({ ...agentForm, displayName: event.target.value })} required minLength={2} /></label>
-            <label className="mt-3 block text-sm font-bold">Agent email<input className={fieldClass} type="email" value={agentForm.email} onChange={(event) => setAgentForm({ ...agentForm, email: event.target.value })} required /></label>
-            <button className="mt-5 rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white">Create agent account</button>
-            {createdAgent && <div className="mt-5 rounded-lg border border-amber-300 bg-amber-50 p-4"><strong>Copy this once and give it to the agent</strong><p>Email: {createdAgent.email}</p><p className="break-all font-mono">Temporary password: {createdAgent.temporaryPassword}</p></div>}
-          </form>
-          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Agent accounts</h2>{agents.map((agent) => <article key={agent.uid} className="mt-3 flex items-center justify-between rounded-lg border p-3"><span><strong>{agent.displayName || agent.email}</strong><small className="block text-slate-500">{agent.email} · {agent.disabled ? "Disabled" : "Active"}</small></span>{!agent.disabled && <button onClick={() => void disableAgent(agent.uid)} className="rounded border border-red-400 px-3 py-2 text-sm font-bold text-red-700">Disable</button>}</article>)}</div>
-        </section>}
       </div>}
 
       {chosen && <div className="fixed inset-0 z-20 grid place-items-center bg-slate-950/60 p-4" role="dialog" aria-modal="true"><section className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-6">

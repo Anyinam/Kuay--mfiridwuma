@@ -93,11 +93,6 @@ authRouter.post("/bootstrap-admin", authenticate, async (req, res) => {
     res.status(403).json({ error: "This verified account is not authorized to bootstrap an administrator." });
     return;
   }
-  const completed = (await listRecords<{ id: string }>("system")).some((record) => record.id === "admin-bootstrap");
-  if (completed) {
-    res.status(409).json({ error: "Administrator setup has already been completed." });
-    return;
-  }
   const firebaseUser = await auth.getUser(req.user!.uid);
   if (firebaseUser.email?.toLowerCase() !== expectedEmail || !firebaseUser.emailVerified) {
     res.status(403).json({ error: "This verified account is not authorized to bootstrap an administrator." });
@@ -117,7 +112,6 @@ authRouter.post("/bootstrap-admin", authenticate, async (req, res) => {
     pageToken = users.pageToken;
   } while (pageToken);
 
-  await auth.setCustomUserClaims(req.user!.uid, { ...(firebaseUser.customClaims || {}), role: "admin", forcePasswordChange: false });
   const recorded = await recordAdminBootstrap({
     id: "admin-bootstrap",
     uid: req.user!.uid,
@@ -127,6 +121,7 @@ authRouter.post("/bootstrap-admin", authenticate, async (req, res) => {
     res.status(409).json({ error: "Administrator setup has already been completed." });
     return;
   }
+  await auth.setCustomUserClaims(req.user!.uid, { ...(firebaseUser.customClaims || {}), role: "admin", forcePasswordChange: false });
   res.json({ role: "admin", refreshToken: true });
 });
 

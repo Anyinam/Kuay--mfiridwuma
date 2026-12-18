@@ -16,12 +16,15 @@ const config = {
 
 let webRecaptchaVerifier: RecaptchaVerifier | null = null;
 
-function getWebAuth() {
+export function getWebFirebaseApp() {
   if (!config.apiKey || !config.authDomain || !config.projectId || !config.appId) {
     throw new Error("Firebase sign-in is not configured. Set the EXPO_PUBLIC_FIREBASE_* variables and rebuild.");
   }
-  const app = getApps().length ? getApps()[0] : initializeApp(config);
-  return getAuth(app);
+  return getApps().length ? getApps()[0] : initializeApp(config);
+}
+
+function getWebAuth() {
+  return getAuth(getWebFirebaseApp());
 }
 
 export function farmerFirebaseConfigured() {

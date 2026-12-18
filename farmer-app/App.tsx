@@ -4,8 +4,9 @@ import type { AvailabilityMode, CircularFertilizerOrder, CropType, Farmer, Harve
 import { SUPPORTED_CROPS } from "@circular/shared";
 import { api } from "./src/api";
 import { farmerFirebaseConfigured, observeFarmerAuth, requestPhoneCode, signOutFarmer, type PhoneChallenge } from "./src/auth";
+import { generateFarmAdvice } from "./src/aiAdvice";
 
-type Screen = "Home" | "List produce" | "Prices" | "Advisories" | "Fertilizer" | "Payouts" | "Profile";
+type Screen = "Home" | "List produce" | "Prices" | "Advisories" | "AI Advice" | "Fertilizer" | "Payouts" | "Profile";
 type FarmerForm = Pick<Farmer, "fullName" | "phoneNumber" | "preferredLanguage" | "region" | "district" | "community" | "momoNetwork" | "momoNumber">;
 type TextFieldProps = { label: string; value: string; onChangeText: (value: string) => void; keyboardType?: "default" | "numeric" | "phone-pad"; multiline?: boolean };
 
@@ -54,6 +55,9 @@ export default function App() {
   const [acreage, setAcreage] = useState("");
   const [polygonText, setPolygonText] = useState("");
   const [bagsQuantity, setBagsQuantity] = useState("1");
+  const [adviceCrop, setAdviceCrop] = useState<CropType>("Maize");
+  const [adviceQuestion, setAdviceQuestion] = useState("");
+  const [adviceResponse, setAdviceResponse] = useState("");
 
   const refresh = useCallback(async (current: Farmer) => {
     try {
@@ -188,6 +192,21 @@ export default function App() {
     finally { setBusy(false); }
   };
 
+  const askFarmAssistant = async () => {
+    if (!farmer) return setError("Create a farmer profile before asking for tailored advice.");
+    setBusy(true); setError(""); setNotice(""); setAdviceResponse("");
+    try {
+      setAdviceResponse(await generateFarmAdvice({
+        question: adviceQuestion,
+        cropType: adviceCrop,
+        farmer,
+        advisories
+      }));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not get farming advice.");
+    } finally { setBusy(false); }
+  };
+
   const title = screen === "Home" ? `Welcome${farmer ? `, ${farmer.fullName.split(" ")[0]}` : ""}` : screen;
   if (!authReady) return <View style={{ flex: 1, justifyContent: "center", alignItems: "center", backgroundColor: "#f6f8f2" }}><ActivityIndicator color="#1b4332" /></View>;
   if (!authUser) return <View style={{ flex: 1, backgroundColor: "#f6f8f2", justifyContent: "center", padding: 22 }}>
@@ -242,6 +261,7 @@ export default function App() {
           <Button title="View my listings" secondary onPress={() => { setScreen("List produce"); }} />
           <Button title="Check local market prices" secondary onPress={() => setScreen("Prices")} />
           <Button title="Weather & seasonal advice" secondary onPress={() => setScreen("Advisories")} />
+          <Button title="Ask AI farming assistant" secondary onPress={() => setScreen("AI Advice")} />
           <Button title="Order circular fertilizer" secondary onPress={() => setScreen("Fertilizer")} />
           <Button title="View orders & payout status" secondary onPress={() => setScreen("Payouts")} />
           {!farmer && <Button title="Create farmer profile" onPress={() => setScreen("Profile")} />}
@@ -297,6 +317,16 @@ export default function App() {
             <Text style={{ color: "#66756b", fontSize: 12, marginTop: 5 }}>Valid until {new Date(item.validUntil).toLocaleDateString()}</Text>
           </View>)}
           <Button title="Refresh advisories" secondary onPress={() => farmer && refresh(farmer)} />
+        </>}
+        {screen === "AI Advice" && <>
+          <Text style={{ color: "#52665a" }}>Ask for general crop guidance. This assistant does not provide live weather forecasts or replace a local agricultural extension officer.</Text>
+          <Text style={styles.label}>Crop</Text>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
+            {SUPPORTED_CROPS.map((crop) => <Pressable key={crop} onPress={() => setAdviceCrop(crop)} style={{ backgroundColor: adviceCrop === crop ? "#1b4332" : "#e9f5db", padding: 10, borderRadius: 8, marginRight: 8, marginBottom: 8 }}><Text style={{ color: adviceCrop === crop ? "white" : "#1b4332", fontWeight: "800" }}>{crop}</Text></Pressable>)}
+          </View>
+          <Field label="What would you like help with?" value={adviceQuestion} onChangeText={setAdviceQuestion} multiline />
+          <Button title={busy ? "Getting advice..." : "Ask the farming assistant"} disabled={busy || !adviceQuestion.trim()} onPress={askFarmAssistant} />
+          {adviceResponse ? <View style={styles.card}><Text style={{ fontSize: 17, fontWeight: "900", color: "#1b4332" }}>Suggested guidance</Text><Text style={{ marginTop: 8, lineHeight: 22 }}>{adviceResponse}</Text><Text style={{ color: "#66756b", fontSize: 12, marginTop: 10 }}>General information only. Check local conditions and confirm important decisions with an agricultural extension officer.</Text></View> : null}
         </>}
         {screen === "Fertilizer" && <>
           <Text>Request circular organic fertilizer. Final delivery and payment are confirmed by a field agent.</Text>

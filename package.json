@@ -6,11 +6,13 @@
     "farmer-app",
     "agent-app",
     "buyer-web-app",
+    "admin-web-app",
     "shared"
   ],
   "scripts": {
     "dev:backend": "npm run dev --workspace backend",
     "dev:buyer": "npm run dev --workspace buyer-web-app",
+    "dev:admin": "npm run dev --workspace @circular/admin-web-app",
     "start:farmer": "npm run start --workspace farmer-app",
     "start:agent": "npm run start --workspace agent-app"
   },

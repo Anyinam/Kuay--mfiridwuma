@@ -57,5 +57,9 @@ test("accepted orders reserve stock, and cancellation releases it", async (t) =>
     recordAdminBootstrap({ id: "admin-bootstrap", uid: "operator-2", createdAt: new Date().toISOString() })
   ]);
   assert.equal(bootstrapClaims.filter(Boolean).length, 1);
+  const winner = bootstrapClaims[0] ? "operator-1" : "operator-2";
+  const other = winner === "operator-1" ? "operator-2" : "operator-1";
+  assert.equal(await recordAdminBootstrap({ id: "admin-bootstrap", uid: winner, createdAt: new Date().toISOString() }), true);
+  assert.equal(await recordAdminBootstrap({ id: "admin-bootstrap", uid: other, createdAt: new Date().toISOString() }), false);
   assert.equal((await listRecords<{ id: string }>("system")).filter((record) => record.id === "admin-bootstrap").length, 1);
 });

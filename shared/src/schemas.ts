@@ -6,7 +6,7 @@ export const gpsPointSchema = z.object({ lat: z.number(), lng: z.number() });
 export const farmerSchema = z.object({
   id: z.string().min(1),
   fullName: z.string().min(2),
-  phoneNumber: z.string().regex(/^(\+233|0)\d{9,12}$/),
+  phoneNumber: z.string().regex(/^(\+[1-9]\d{7,14}|0\d{9,12})$/),
   preferredLanguage: z.enum(["twi", "ewe", "ga", "hausa", "en"]),
   region: z.string(),
   district: z.string(),
