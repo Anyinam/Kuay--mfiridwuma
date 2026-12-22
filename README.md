@@ -14,6 +14,8 @@ It gives farmers and field agents a practical way to:
 - record forecasted and harvested supply;
 - publish pre-harvest and hub-stocked batches;
 - view public district prices and advisories;
+- learn practical farm-management and digital-agriculture skills;
+- apply precision-agriculture principles to improve crop health and efficiency;
 - demonstrate the origin and quality of each batch; and
 - participate in an order workflow from request through fulfillment.
 
@@ -24,7 +26,8 @@ Our aim is to create a transparent, inclusive, and circular agricultural value c
 - farmers receive reliable market signals and wider buyer access;
 - buyers can compare verified supply and make quantity-based orders;
 - field agents can onboard and support farmers in low-connectivity settings;
-- administrators can publish prices, advisories, and manage operational roles; and
+- administrators can publish prices, advisories, and manage operational roles;
+- farmers can develop their knowledge of farm management, digital agriculture, and precision agriculture to improve crop health, resource efficiency, and productive yields; and
 - suitable export-grade output can be allocated to processing and organic fertilizer can be generated from eligible crop residue.
 
 ## Goals
@@ -36,6 +39,8 @@ Our aim is to create a transparent, inclusive, and circular agricultural value c
 5. **Reduce agricultural waste** by allocating eligible export-grade produce to processing and calculating organic fertilizer output from circular processing.
 6. **Create a controlled pilot** with clear order thresholds, stock reservations, administrator review, and explicit limitations for pre-harvest commitments.
 7. **Prepare for regional expansion** through shared Ghana-specific constants, modular app workspaces, and provider-adapter boundaries.
+8. **Build farmer capability** through practical education in farm planning, recordkeeping, soil and input management, crop health, digital tools, weather awareness, and precision-agriculture decisions.
+9. **Improve productivity sustainably** by helping farmers make timely, evidence-based decisions that protect yields, reduce avoidable input waste, and promote healthier farms.
 
 ## Problems and solutions
 
@@ -50,6 +55,9 @@ Our aim is to create a transparent, inclusive, and circular agricultural value c
 | Pre-harvest sales can mislead buyers or expose farmers to unsuitable commitments | Pre-harvest listings require separate terms acknowledgment and remain conditional until harvest quantity and grade are confirmed. |
 | Small market transactions and commercial supply need different controls | Orders use small, manual-review, and commercial tiers based on quantity, with administrators responsible for acceptance or rejection. |
 | Digital identity and operations may be abused | Firebase authentication and role claims govern farmer, agent, buyer, and administrator permissions. |
+| Farmers lack practical access to farm-management and digital-skills training | Combine market and plot records with localized advisories, AI-assisted general guidance, and field-agent support. |
+| Excess or poorly timed inputs can harm productivity and the environment | Promote soil, planting, weather, fertilizer, water, and crop-health recordkeeping so decisions can become more precise and efficient. |
+| Low digital confidence and connectivity limit adoption of new farm practices | Use simple mobile workflows, offline field-agent support, USSD access, and locally relevant language options. |
 
 ## How we operate
 
@@ -60,6 +68,19 @@ Our aim is to create a transparent, inclusive, and circular agricultural value c
 - **Buyers** browse available supply, submit requests, and select pickup or delivery options.
 - **Administrators** review operations, accept or reject orders, publish prices and advisories, and manage agent accounts.
 - **Processors and exporters** use the buyer-facing portal to source maize, cassava, soybeans, tomatoes, and peppers when represented by an accepted supply request.
+- **Extension and training partners** can support farmer education using the platform's plots, batches, prices, advisories, and field-agent workflows.
+
+### Farmer learning and management
+
+The platform's education approach should combine:
+
+- **Farm planning:** plot size, crop selection, planting and harvest dates, yield estimates, and seasonal decisions;
+- **Digital agriculture:** digital farmer records, mobile reporting, batch traceability, market information, and offline/USSD access;
+- **Precision agriculture:** field-specific observations, GPS plot boundaries, crop and input records, expected-yield tracking, and more targeted management actions;
+- **Crop health:** monitoring growth and symptoms, recording fertilizer use, and applying published advisories and expert guidance;
+- **Resource efficiency:** matching inputs and water to actual field needs, avoiding avoidable waste, and protecting soil and surrounding ecosystems;
+- **Business management:** understanding costs, market prices, quantities, quality grades, buyer requests, and harvest timing;
+- **Safe, practical adoption:** keeping training locally relevant and always using AI guidance and published advice as general support rather than a substitute for qualified agricultural expertise.
 
 ### Supply workflow
 
@@ -118,6 +139,7 @@ Implemented MVP workflows include:
 - traceability lookups;
 - USSD menu entry points;
 - agent offline queue synchronization;
+- Firebase AI-assisted general farmer guidance using published advisories as context;
 - circular processing allocation calculations; and
 - district and language-aware advisory data structures.
 
