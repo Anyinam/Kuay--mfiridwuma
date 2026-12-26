@@ -3,6 +3,18 @@
     "name": "Circular Farmer",
     "slug": "circular-farmer",
     "orientation": "portrait",
-    "plugins": ["@react-native-firebase/app", "@react-native-firebase/app-check"]
+    "plugins": [
+      "@react-native-firebase/app",
+      "@react-native-firebase/app-check",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow the Circular Farmer app to select crop and harvest photos for AI assessments.",
+          "cameraPermission": "Allow the Circular Farmer app to take crop and harvest photos for AI assessments.",
+          "microphonePermission": false,
+          "granularPermissions": ["photo"]
+        }
+      ]
+    ]
   }
 }

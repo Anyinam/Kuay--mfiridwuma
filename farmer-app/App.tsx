@@ -1,14 +1,31 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, Image, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import * as ImagePicker from "expo-image-picker";
 import type { AvailabilityMode, CircularFertilizerOrder, CropType, Farmer, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
-import { SUPPORTED_CROPS } from "@circular/shared";
+import { isNationalMarketPrice, SUPPORTED_CROPS } from "@circular/shared";
 import { api } from "./src/api";
 import { farmerFirebaseConfigured, observeFarmerAuth, requestPhoneCode, signOutFarmer, type PhoneChallenge } from "./src/auth";
-import { generateFarmAdvice } from "./src/aiAdvice";
+import {
+  diagnoseCropPhoto,
+  generateFarmAdvice,
+  preGradeHarvestPhoto,
+  type CropDiagnosticResult,
+  type ImageInput,
+  type ImageMimeType,
+  type ProducePreGradeResult
+} from "./src/aiAdvice";
 
 type Screen = "Home" | "List produce" | "Prices" | "Advisories" | "AI Advice" | "Fertilizer" | "Payouts" | "Profile";
 type FarmerForm = Pick<Farmer, "fullName" | "phoneNumber" | "preferredLanguage" | "region" | "district" | "community" | "momoNetwork" | "momoNumber">;
 type TextFieldProps = { label: string; value: string; onChangeText: (value: string) => void; keyboardType?: "default" | "numeric" | "phone-pad"; multiline?: boolean };
+type SelectedCropPhoto = { image: ImageInput; uri: string; fileName: string };
+type ListingEditForm = {
+  cropType: CropType;
+  weightKg: string;
+  moistureContentPercent: string;
+  qualityGrade: HarvestBatch["qualityGrade"];
+  availabilityMode: AvailabilityMode;
+};
 
 const API_ERROR = "Unable to connect to the marketplace. Check your connection and try again.";
 const styles = {
@@ -25,6 +42,10 @@ function Button({ title, onPress, secondary = false, disabled = false }: { title
   return <Pressable disabled={disabled} onPress={onPress} style={{ backgroundColor: secondary ? "#e9f5db" : "#1b4332", opacity: disabled ? 0.6 : 1, padding: 14, borderRadius: 10, marginTop: 12 }}>
     <Text style={{ textAlign: "center", fontSize: 16, fontWeight: "800", color: secondary ? "#1b4332" : "white" }}>{title}</Text>
   </Pressable>;
+}
+
+function isImageMimeType(mimeType: string | null | undefined): mimeType is ImageMimeType {
+  return mimeType === "image/jpeg" || mimeType === "image/png" || mimeType === "image/webp";
 }
 
 export default function App() {
@@ -58,6 +79,16 @@ export default function App() {
   const [adviceCrop, setAdviceCrop] = useState<CropType>("Maize");
   const [adviceQuestion, setAdviceQuestion] = useState("");
   const [adviceResponse, setAdviceResponse] = useState("");
+  const [cropPhoto, setCropPhoto] = useState<SelectedCropPhoto | null>(null);
+  const [cropPhotoNote, setCropPhotoNote] = useState("");
+  const [diagnosticResult, setDiagnosticResult] = useState<CropDiagnosticResult | null>(null);
+  const [preGradeResult, setPreGradeResult] = useState<ProducePreGradeResult | null>(null);
+  const [estimatedWeightKg, setEstimatedWeightKg] = useState("");
+  const [editingBatchId, setEditingBatchId] = useState<string | null>(null);
+  const [listingEditForm, setListingEditForm] = useState<ListingEditForm>({
+    cropType: "Maize", weightKg: "", moistureContentPercent: "0",
+    qualityGrade: "Local-Market", availabilityMode: "HUB_STOCKED"
+  });
 
   const refresh = useCallback(async (current: Farmer) => {
     try {
@@ -172,11 +203,43 @@ export default function App() {
         })
       });
       await refresh(farmer);
-      setNotice("Produce listing saved and visible in the buyer marketplace.");
+      setNotice("Produce listing sent for administrator review. Buyers can see it after approval.");
       setWeight(""); setAcreage(""); setHarvestDate(""); setPolygonText("");
       setScreen("Home");
     } catch (requestError) { setError(requestError instanceof Error ? requestError.message : API_ERROR); }
     finally { setBusy(false); }
+  };
+
+  const editListing = (batch: HarvestBatch) => {
+    setEditingBatchId(batch.batchId);
+    setListingEditForm({
+      cropType: batch.cropType,
+      weightKg: String(batch.weightKg),
+      moistureContentPercent: String(batch.moistureContentPercent),
+      qualityGrade: batch.qualityGrade,
+      availabilityMode: batch.availabilityMode || (batch.status === "Forecasted" ? "PRE_HARVEST" : "HUB_STOCKED")
+    });
+  };
+
+  const saveListingChanges = async (batchId: string) => {
+    if (!farmer) return;
+    setBusy(true); setError(""); setNotice("");
+    try {
+      await api(`/batches/${encodeURIComponent(batchId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          ...listingEditForm,
+          weightKg: Number(listingEditForm.weightKg),
+          moistureContentPercent: Number(listingEditForm.moistureContentPercent),
+          status: listingEditForm.availabilityMode === "PRE_HARVEST" ? "Forecasted" : "Harvested"
+        })
+      });
+      setEditingBatchId(null);
+      await refresh(farmer);
+      setNotice("Listing corrected and returned to pending administrator review.");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not update produce listing.");
+    } finally { setBusy(false); }
   };
 
   const orderFertilizer = async () => {
@@ -204,6 +267,56 @@ export default function App() {
       }));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not get farming advice.");
+    } finally { setBusy(false); }
+  };
+
+  const selectCropPhoto = async (useCamera: boolean) => {
+    setError(""); setNotice("");
+    try {
+      const result = useCamera
+        ? await ImagePicker.launchCameraAsync({ mediaTypes: ["images"], base64: true, quality: 0.8 })
+        : await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], base64: true, quality: 0.8 });
+      if (result.canceled) return;
+      const asset = result.assets[0];
+      if (!asset.base64) throw new Error("The selected photo did not include image data. Please choose another photo.");
+      if (!isImageMimeType(asset.mimeType)) throw new Error("Choose a JPEG, PNG, or WebP photo.");
+      setCropPhoto({
+        image: { base64: asset.base64, mimeType: asset.mimeType },
+        uri: asset.uri,
+        fileName: asset.fileName || "Selected crop photo"
+      });
+      setDiagnosticResult(null);
+      setPreGradeResult(null);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not select a crop photo.");
+    }
+  };
+
+  const diagnoseSelectedCropPhoto = async () => {
+    if (!cropPhoto) return setError("Choose or take a crop photo first.");
+    setBusy(true); setError(""); setNotice(""); setDiagnosticResult(null);
+    try {
+      setDiagnosticResult(await diagnoseCropPhoto({
+        crop: adviceCrop,
+        note: cropPhotoNote,
+        image: cropPhoto.image
+      }));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not diagnose the crop photo.");
+    } finally { setBusy(false); }
+  };
+
+  const preGradeSelectedHarvestPhoto = async () => {
+    if (!cropPhoto) return setError("Choose or take a harvest photo first.");
+    setBusy(true); setError(""); setNotice(""); setPreGradeResult(null);
+    try {
+      setPreGradeResult(await preGradeHarvestPhoto({
+        crop: adviceCrop,
+        estimatedWeightKg: estimatedWeightKg ? Number(estimatedWeightKg) : undefined,
+        image: cropPhoto.image
+      }));
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not pre-grade the harvest photo.");
     } finally { setBusy(false); }
   };
 
@@ -276,7 +389,7 @@ export default function App() {
         </>}
         {screen === "List produce" && <>
           {farmer ? <>
-            <Text>Listings are published to the buyer portal after saving.</Text>
+            <Text>New and corrected listings appear to buyers after administrator approval.</Text>
             <View style={{ flexDirection: "row", marginTop: 12 }}>
               {SUPPORTED_CROPS.map((crop) => <Pressable key={crop} onPress={() => setCropType(crop)} style={{ backgroundColor: cropType === crop ? "#1b4332" : "#e9f5db", padding: 12, borderRadius: 8, marginRight: 8, marginBottom: 8 }}><Text style={{ color: cropType === crop ? "white" : "#1b4332", fontWeight: "800" }}>{crop}</Text></Pressable>)}
             </View>
@@ -290,17 +403,51 @@ export default function App() {
             <Field label="Farm size (acres)" value={acreage} onChangeText={setAcreage} keyboardType="numeric" />
             <Field label="Expected harvest date (YYYY-MM-DD)" value={harvestDate} onChangeText={setHarvestDate} />
             <Field label="Farm boundary GPS points (latitude,longitude per line; 3+ points)" value={polygonText} onChangeText={setPolygonText} multiline />
-            <Button title={busy ? "Publishing..." : "Publish listing"} disabled={busy || !weight || !acreage || !harvestDate} onPress={createListing} />
+            <Button title={busy ? "Submitting..." : "Submit for admin review"} disabled={busy || !weight || !acreage || !harvestDate} onPress={createListing} />
           </> : <View style={styles.card}><Text>Create a farmer profile before you can publish produce.</Text><Button title="Create profile" onPress={() => setScreen("Profile")} /></View>}
           <Text style={{ fontSize: 19, fontWeight: "800", color: "#1b4332", marginTop: 24 }}>My produce listings</Text>
-          {batches.length === 0 ? <Text style={{ color: "#52665a", marginTop: 8 }}>No listings yet. Add your first harvest above.</Text> : batches.map((batch) =>
-            <View key={batch.batchId} style={styles.card}><Text style={{ fontWeight: "800" }}>{batch.cropType} · {batch.weightKg.toLocaleString()} kg</Text><Text>{batch.status} · {batch.qualityGrade} · {batch.batchId}</Text></View>)}
+          {batches.length === 0 ? <Text style={{ color: "#52665a", marginTop: 8 }}>No listings yet. Add your first harvest above.</Text> : batches.map((batch) => {
+            const availableKg = batch.availableKg ?? batch.weightKg;
+            const reservedKg = batch.reservedKg ?? Math.max(0, batch.weightKg - availableKg);
+            return <View key={batch.batchId} style={styles.card}>
+              <Text style={{ fontWeight: "800" }}>{batch.cropType} · {batch.weightKg.toLocaleString()} kg listed</Text>
+              <Text>{batch.status} · {batch.qualityGrade} · {batch.batchId}</Text>
+              <Text style={{ marginTop: 4, color: batch.listingReviewStatus === "Rejected" ? "#b42318" : "#52665a" }}>
+                Review: {batch.listingReviewStatus || "Legacy · already published"}{batch.listingReviewNote ? ` · ${batch.listingReviewNote}` : ""}
+              </Text>
+              <Text style={{ color: "#52665a", marginTop: 5 }}>{availableKg.toLocaleString()} kg currently available · {reservedKg.toLocaleString()} kg reserved for accepted orders</Text>
+              {["Forecasted", "Harvested"].includes(batch.status)
+                ? <Button title="Correct listing" secondary onPress={() => editListing(batch)} />
+                : <Text style={{ color: "#66756b", marginTop: 8 }}>Closed batches are read-only.</Text>}
+              {editingBatchId === batch.batchId && <>
+                <Text style={{ fontWeight: "800", color: "#344e41", marginTop: 12 }}>Crop</Text>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 8 }}>{SUPPORTED_CROPS.map((crop) =>
+                  <Pressable key={crop} onPress={() => setListingEditForm({ ...listingEditForm, cropType: crop })} style={{ backgroundColor: listingEditForm.cropType === crop ? "#1b4332" : "#e9f5db", padding: 10, borderRadius: 8, marginRight: 7, marginBottom: 5 }}>
+                    <Text style={{ color: listingEditForm.cropType === crop ? "white" : "#1b4332", fontWeight: "700" }}>{crop}</Text>
+                  </Pressable>)}</View>
+                <Field label="Correct weight (kg)" value={listingEditForm.weightKg} onChangeText={(value) => setListingEditForm({ ...listingEditForm, weightKg: value })} keyboardType="numeric" />
+                <Field label="Moisture content (%)" value={listingEditForm.moistureContentPercent} onChangeText={(value) => setListingEditForm({ ...listingEditForm, moistureContentPercent: value })} keyboardType="numeric" />
+                <Text style={{ fontWeight: "800", color: "#344e41", marginTop: 12 }}>Quality grade</Text>
+                {(["Export-Grade", "Processing-Grade", "Local-Market"] as const).map((grade) =>
+                  <Pressable key={grade} onPress={() => setListingEditForm({ ...listingEditForm, qualityGrade: grade })} style={{ backgroundColor: listingEditForm.qualityGrade === grade ? "#dcfce7" : "white", padding: 10, borderRadius: 8, marginTop: 6, borderWidth: 1, borderColor: "#a3b18a" }}>
+                    <Text style={{ color: "#1b4332", fontWeight: "700" }}>{grade}</Text>
+                  </Pressable>)}
+                <Text style={{ fontWeight: "800", color: "#344e41", marginTop: 12 }}>Availability</Text>
+                {([
+                  ["PRE_HARVEST", "Pre-harvest forecast"],
+                  ["HUB_STOCKED", "Harvested / ready stock"]
+                ] as const).map(([mode, label]) => <Pressable key={mode} onPress={() => setListingEditForm({ ...listingEditForm, availabilityMode: mode })} style={{ marginTop: 7, padding: 10, borderRadius: 9, backgroundColor: listingEditForm.availabilityMode === mode ? "#dcfce7" : "white", borderWidth: 1, borderColor: "#a3b18a" }}><Text style={{ color: "#1b4332", fontWeight: "800" }}>{label}</Text></Pressable>)}
+                <Button title={busy ? "Saving..." : "Save correction for review"} disabled={busy || !listingEditForm.weightKg} onPress={() => void saveListingChanges(batch.batchId)} />
+                <Button title="Cancel" secondary onPress={() => setEditingBatchId(null)} />
+              </>}
+            </View>;
+          })}
         </>}
         {screen === "Prices" && <>
           <Text style={{ color: "#52665a" }}>{farmer ? `Managed prices for ${farmer.district}.` : "Prices are entered by the marketplace team."}</Text>
           {!prices.length && <View style={styles.card}><Text>No price has been published for this district yet. The marketplace team updates prices as market information is verified.</Text></View>}
           {prices.map((price) => <View key={`${price.cropType}-${price.district}`} style={styles.card}>
-            <Text style={{ fontSize: 20, fontWeight: "800", color: "#1b4332" }}>{price.cropType} · {price.district}</Text>
+            <Text style={{ fontSize: 20, fontWeight: "800", color: "#1b4332" }}>{price.cropType} · {isNationalMarketPrice(price) ? "National benchmark (fallback)" : price.district}</Text>
             <Text style={{ marginTop: 6 }}>Farm gate: GHS {price.farmGatePriceGHS.toFixed(2)}/kg</Text>
             <Text>Market: GHS {price.marketPriceGHS.toFixed(2)}/kg</Text>
             <Text style={{ color: "#66756b", fontSize: 12 }}>Updated {new Date(price.updatedAt).toLocaleString()}</Text>
@@ -319,14 +466,51 @@ export default function App() {
           <Button title="Refresh advisories" secondary onPress={() => farmer && refresh(farmer)} />
         </>}
         {screen === "AI Advice" && <>
-          <Text style={{ color: "#52665a" }}>Ask for general crop guidance. This assistant does not provide live weather forecasts or replace a local agricultural extension officer.</Text>
+          <Text style={{ color: "#52665a" }}>Choose a crop and photo for visual diagnosis or harvest pre-grading. AI assessments do not replace a local agricultural extension officer.</Text>
           <Text style={styles.label}>Crop</Text>
           <View style={{ flexDirection: "row", flexWrap: "wrap", marginTop: 6 }}>
             {SUPPORTED_CROPS.map((crop) => <Pressable key={crop} onPress={() => setAdviceCrop(crop)} style={{ backgroundColor: adviceCrop === crop ? "#1b4332" : "#e9f5db", padding: 10, borderRadius: 8, marginRight: 8, marginBottom: 8 }}><Text style={{ color: adviceCrop === crop ? "white" : "#1b4332", fontWeight: "800" }}>{crop}</Text></Pressable>)}
           </View>
-          <Field label="What would you like help with?" value={adviceQuestion} onChangeText={setAdviceQuestion} multiline />
-          <Button title={busy ? "Getting advice..." : "Ask the farming assistant"} disabled={busy || !adviceQuestion.trim()} onPress={askFarmAssistant} />
-          {adviceResponse ? <View style={styles.card}><Text style={{ fontSize: 17, fontWeight: "900", color: "#1b4332" }}>Suggested guidance</Text><Text style={{ marginTop: 8, lineHeight: 22 }}>{adviceResponse}</Text><Text style={{ color: "#66756b", fontSize: 12, marginTop: 10 }}>General information only. Check local conditions and confirm important decisions with an agricultural extension officer.</Text></View> : null}
+          <View style={[styles.card, { marginTop: 24 }]}>
+            <Text style={{ fontSize: 19, fontWeight: "900", color: "#1b4332" }}>Crop photo diagnostics & harvest pre-grading</Text>
+            <Text style={{ color: "#52665a", marginTop: 6 }}>Choose or take a photo for visual crop-health guidance or a provisional harvest grade.</Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <Button title="Choose photo" secondary disabled={busy} onPress={() => void selectCropPhoto(false)} />
+              <Button title="Take photo" secondary disabled={busy} onPress={() => void selectCropPhoto(true)} />
+            </View>
+            {cropPhoto && <View style={{ marginTop: 12 }}>
+              <Image source={{ uri: cropPhoto.uri }} resizeMode="cover" style={{ width: "100%", height: 190, borderRadius: 10 }} />
+              <Text style={{ color: "#52665a", marginTop: 5 }}>{cropPhoto.fileName}</Text>
+            </View>}
+            <Field label="Photo note (optional)" value={cropPhotoNote} onChangeText={setCropPhotoNote} multiline />
+            <Button title={busy ? "Assessing photo..." : "Diagnose crop photo"} disabled={busy || !cropPhoto} onPress={diagnoseSelectedCropPhoto} />
+            {diagnosticResult && <View style={[styles.card, { marginTop: 12, borderColor: diagnosticResult.needsFieldAgentEscalation ? "#f3c969" : "#d8e2cf" }]}>
+              <Text style={{ fontSize: 17, fontWeight: "900", color: "#1b4332" }}>Crop assessment: {diagnosticResult.likelyIssue}</Text>
+              <Text style={{ marginTop: 5 }}>Confidence: {diagnosticResult.confidence}</Text>
+              <Text style={styles.label}>Symptoms observed</Text>
+              {diagnosticResult.symptomsObserved.map((symptom, index) => <Text key={`${index}-${symptom}`} style={{ marginTop: 3 }}>• {symptom}</Text>)}
+              <Text style={styles.label}>Immediate low-cost steps</Text>
+              {diagnosticResult.immediateActionSteps.map((step, index) => <Text key={`${index}-${step}`} style={{ marginTop: 3 }}>{index + 1}. {step}</Text>)}
+              {diagnosticResult.needsFieldAgentEscalation && <Text style={{ marginTop: 10, color: "#8a4b08", fontWeight: "800" }}>Ask a field agent for help: {diagnosticResult.escalationReason || "The issue needs an in-person assessment."}</Text>}
+            </View>}
+            <Field label="Estimated harvest weight (kg, optional)" value={estimatedWeightKg} onChangeText={setEstimatedWeightKg} keyboardType="numeric" />
+            <Button title={busy ? "Assessing photo..." : "Pre-grade harvest photo"} secondary disabled={busy || !cropPhoto} onPress={preGradeSelectedHarvestPhoto} />
+            {preGradeResult && <View style={styles.card}>
+              <Text style={{ fontSize: 17, fontWeight: "900", color: "#1b4332" }}>Provisional grade: {preGradeResult.estimatedGrade}</Text>
+              <Text style={{ marginTop: 5 }}>Shelf-life urgency: {preGradeResult.shelfLifeUrgency}</Text>
+              {preGradeResult.visualNotes.map((note, index) => <Text key={`${index}-${note}`} style={{ marginTop: 4 }}>• {note}</Text>)}
+              <Text style={{ marginTop: 8 }}>{preGradeResult.buyerConfidenceSummary}</Text>
+              <Text style={{ marginTop: 5, fontWeight: "800" }}>Recommended action: {preGradeResult.recommendedAction}</Text>
+              <Text style={{ color: "#66756b", fontSize: 12, marginTop: 8 }}>Visual pre-grade only; confirm quality before sale or dispatch.</Text>
+            </View>}
+          </View>
+          <View style={[styles.card, { marginTop: 18 }]}>
+            <Text style={{ fontSize: 19, fontWeight: "900", color: "#1b4332" }}>Ask the text-based farming assistant</Text>
+            <Text style={{ color: "#52665a", marginTop: 6 }}>Ask a general question using your local advisories as context.</Text>
+            <Field label="What would you like help with?" value={adviceQuestion} onChangeText={setAdviceQuestion} multiline />
+            <Button title={busy ? "Getting advice..." : "Ask the farming assistant"} disabled={busy || !adviceQuestion.trim()} onPress={askFarmAssistant} />
+            {adviceResponse ? <View style={styles.card}><Text style={{ fontSize: 17, fontWeight: "900", color: "#1b4332" }}>Suggested guidance</Text><Text style={{ marginTop: 8, lineHeight: 22 }}>{adviceResponse}</Text><Text style={{ color: "#66756b", fontSize: 12, marginTop: 10 }}>General information only. Check local conditions and confirm important decisions with an agricultural extension officer.</Text></View> : null}
+          </View>
         </>}
         {screen === "Fertilizer" && <>
           <Text>Request circular organic fertilizer. Final delivery and payment are confirmed by a field agent.</Text>
@@ -349,7 +533,7 @@ export default function App() {
         {busy && <ActivityIndicator color="#1b4332" style={{ marginTop: 16 }} />}
       </ScrollView>
       <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ maxHeight: 58, backgroundColor: "white", borderTopWidth: 1, borderColor: "#d8e2cf" }} contentContainerStyle={{ alignItems: "center", paddingHorizontal: 8 }}>
-        {(["Home", "List produce", "Prices", "Advisories", "Fertilizer", "Payouts", "Profile"] as Screen[]).map((item) =>
+        {(["Home", "List produce", "Prices", "Advisories", "AI Advice", "Fertilizer", "Payouts", "Profile"] as Screen[]).map((item) =>
           <Pressable key={item} onPress={() => { setScreen(item); setError(""); setNotice(""); if (farmer) refresh(farmer); }} style={{ paddingHorizontal: 11, paddingVertical: 14, borderBottomWidth: screen === item ? 3 : 0, borderColor: "#1b4332" }}>
             <Text style={{ color: screen === item ? "#1b4332" : "#66756b", fontWeight: screen === item ? "900" : "600", fontSize: 12 }}>{item}</Text>
           </Pressable>)}
