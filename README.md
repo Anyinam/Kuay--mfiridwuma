@@ -140,8 +140,33 @@ Implemented MVP workflows include:
 - USSD menu entry points;
 - agent offline queue synchronization;
 - Firebase AI-assisted general farmer guidance using published advisories as context;
+- Firebase AI Logic multimodal crop-photo diagnostics and harvest-photo pre-grading;
 - circular processing allocation calculations; and
 - district and language-aware advisory data structures.
+
+### Phase 1: Crop-photo diagnostics and harvest pre-grading
+
+The Farmer app exposes two Firebase AI Logic (Gemini) image-assessment functions from `farmer-app/src/aiAdvice.ts`:
+
+- `diagnoseCropPhoto({ crop, note?, image })` returns a structured `CropDiagnosticResult` with the likely issue, confidence, observed symptoms, practical immediate steps, and whether to escalate to a field agent.
+- `preGradeHarvestPhoto({ crop, estimatedWeightKg?, image })` returns a structured `ProducePreGradeResult` with a visual grade, quality notes, shelf-life urgency, buyer-facing summary, and recommended next action.
+
+Both accept an `ImageInput` containing base64-encoded JPEG, PNG, or WebP data. The app requests JSON from the image-capable `gemini-2.5-flash` model. Pre-grading is only a visual farm-gate estimate; unclear photos default to grade B and note poor image quality. These assessments are guidance, not a substitute for field-agent or extension-officer review.
+
+Example camera/gallery integration (the snippet assumes `expo-image-picker` is installed; otherwise pass the same `ImageInput` shape from your image source):
+
+```ts
+import * as ImagePicker from "expo-image-picker";
+import { diagnoseCropPhoto, preGradeHarvestPhoto, type ImageMimeType } from "./src/aiAdvice";
+const picked = await ImagePicker.launchImageLibraryAsync({ mediaTypes: ["images"], base64: true });
+if (picked.canceled) return;
+const asset = picked.assets[0];
+if (!asset.base64) throw new Error("No image data returned by the picker.");
+const image = { base64: asset.base64, mimeType: (asset.mimeType ?? "image/jpeg") as ImageMimeType };
+const diagnosis = await diagnoseCropPhoto({ crop: "maize", image });
+const preGrade = await preGradeHarvestPhoto({ crop: "maize", estimatedWeightKg: 25, image });
+console.log(diagnosis, preGrade);
+```
 
 The following integrations are not yet implemented:
 
