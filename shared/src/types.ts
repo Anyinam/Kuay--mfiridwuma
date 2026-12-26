@@ -4,6 +4,7 @@ export type CropType = "Maize" | "Cassava" | "Soybeans" | "Tomatoes" | "Peppers"
 export type AvailabilityMode = "PRE_HARVEST" | "HUB_STOCKED";
 export type FulfillmentOption = "CITY_HUB_PICKUP" | "DOORSTEP_DELIVERY" | "DIRECT_TO_BUYER";
 export type BuyerTier = "SMALL_ORDER" | "MANUAL_REVIEW" | "COMMERCIAL";
+export type MarketPriceScope = "district" | "national";
 
 export interface GpsPoint {
   lat: number;
@@ -21,7 +22,7 @@ export interface Farmer {
   momoNetwork: MomoNetwork;
   momoNumber: string;
   onboardingChannel: "self-app" | "field-agent" | "ussd";
-  registeredByAgentId?: string;
+  registeredByAgentId?: string | null;
   authUid?: string;
   createdAt: string;
 }
@@ -43,6 +44,9 @@ export interface HarvestBatch {
   farmerId: string;
   farmPlotId: string;
   verifiedByAgentId?: string;
+  listingReviewStatus?: "Pending" | "Approved" | "Rejected";
+  listingReviewNote?: string;
+  listingReviewedAt?: string;
   cropType: CropType;
   weightKg: number;
   moistureContentPercent: number;
@@ -89,11 +93,15 @@ export interface CircularFertilizerOrder {
   discountApplied: boolean;
   seasonalWindow: string;
   status: "Pending" | "Approved" | "Dispatched" | "Delivered";
+  approvedAt?: string;
+  dispatchedAt?: string;
+  deliveredAt?: string;
 }
 
 export interface MarketPrice {
   cropType: CropType;
   district: string;
+  scope?: MarketPriceScope;
   farmGatePriceGHS: number;
   marketPriceGHS: number;
   updatedAt: string;

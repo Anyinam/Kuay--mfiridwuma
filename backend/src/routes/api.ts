@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
 import { Router } from "express";
+import { auth } from "../config/firebase";
 import {
   farmerSchema,
   farmPlotSchema,
@@ -12,7 +12,13 @@ import {
   type CircularFertilizerOrder,
   type WeatherAdvisory
 } from "@circular/shared";
-import { SUPPORTED_CROPS } from "@circular/shared";
+import {
+  NATIONAL_MARKET_DISTRICT,
+  SUPPORTED_CROPS,
+  marketPriceForDistrict,
+  marketPricesForDistrict,
+  type MarketPriceScope
+} from "@circular/shared";
 import { authenticate, allowRoles } from "../middleware/auth";
 import {
   findRecord,
@@ -24,6 +30,8 @@ import {
   upsertRecord
 } from "../services/store";
 import { buyerTierForQuantity, reservedQuantityForBatch } from "../services/orderRules";
+import { isValidFertilizerStatusTransition } from "../services/fertilizerOrderRules";
+import { createBatchId, isFarmerAssignedToAgent, isMarketplaceVisible } from "../services/listingRules";
 
 export const apiRouter = Router();
 
@@ -48,23 +56,18 @@ function requirePriceAdmin(req: import("express").Request, res: import("express"
   return true;
 }
 
-apiRouter.get("/farmers", (req, res, next) => {
-  if (req.query.public === "true" && !req.header("authorization")) return next();
-  return authenticate(req, res, next);
-}, async (req, res) => {
+apiRouter.get("/farmers", authenticate, async (req, res) => {
   const farmers = await listRecords<Farmer>("farmers");
   const phone = typeof req.query.phone === "string" ? req.query.phone : undefined;
-  const isPublicRequest = req.query.public === "true" && !req.user;
-  if (isPublicRequest) {
-    res.json(farmers.map(({ phoneNumber: _phone, momoNumber: _momo, authUid: _authUid, registeredByAgentId: _agentId, ...publicProfile }) => publicProfile));
-    return;
-  }
   if (!req.user) {
     res.status(401).json({ error: "Sign in is required." });
     return;
   }
-  if (req.query.public === "true") {
-    res.json(farmers.map(({ phoneNumber: _phone, momoNumber: _momo, authUid: _authUid, registeredByAgentId: _agentId, ...publicProfile }) => publicProfile));
+  if (req.user.role === "agent") {
+    const assignedFarmers = farmers.filter((farmer) =>
+      isFarmerAssignedToAgent(farmer, req.user!.uid) && (!phone || farmer.phoneNumber === phone)
+    );
+    res.json(assignedFarmers);
     return;
   }
   if (req.user?.role === "farmer") {
@@ -74,6 +77,17 @@ apiRouter.get("/farmers", (req, res, next) => {
       return;
     }
     res.json(ownFarmer ? [ownFarmer] : []);
+    return;
+  }
+  if (req.query.public === "true" && ["buyer", "admin"].includes(String(req.user.role))) {
+    let publicFarmers = farmers;
+    if (req.user.role === "buyer") {
+      const visibleFarmerIds = new Set((await listRecords<HarvestBatch>("batches"))
+        .filter((batch) => isMarketplaceVisible(batch) && ["Forecasted", "Harvested"].includes(batch.status))
+        .map((batch) => batch.farmerId));
+      publicFarmers = farmers.filter((farmer) => visibleFarmerIds.has(farmer.id));
+    }
+    res.json(publicFarmers.map(({ phoneNumber: _phone, momoNumber: _momo, authUid: _authUid, registeredByAgentId: _agentId, ...publicProfile }) => publicProfile));
     return;
   }
   if (!["agent", "admin"].includes(String(req.user.role))) {
@@ -102,11 +116,52 @@ apiRouter.post("/farmers", authenticate, async (req, res) => {
   const farmers = await listRecords<Farmer>("farmers");
   const existing = farmers.find((item) => item.phoneNumber === farmer.phoneNumber);
   if (existing) {
-    res.status(409).json({ error: "A farmer with this phone number is already registered.", farmer: existing });
+    if (req.user.role === "agent" && !isFarmerAssignedToAgent(existing, req.user.uid)) {
+      res.status(403).json({ error: "This farmer must be assigned to you by an administrator before you can access the record." });
+      return;
+    }
+    res.status(409).json({ error: "A farmer with this phone number is already registered." });
     return;
   }
   await insertRecord("farmers", farmer);
   res.status(201).json(farmer);
+});
+
+apiRouter.patch("/farmers/:farmerId/agent", authenticate, async (req, res) => {
+  if (!requirePriceAdmin(req, res)) return;
+  const agentId = req.body?.agentId;
+  if (agentId !== null && (typeof agentId !== "string" || !agentId.trim())) {
+    res.status(400).json({ error: "Provide an agent ID or null to clear the assignment." });
+    return;
+  }
+  if (typeof agentId === "string") {
+    let agent: Awaited<ReturnType<typeof auth.getUser>>;
+    try {
+      agent = await auth.getUser(agentId);
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+      if (code === "auth/user-not-found" || code === "auth/invalid-uid") {
+        res.status(400).json({ error: "Choose an active field-agent account." });
+        return;
+      }
+      throw error;
+    }
+    if (agent.customClaims?.role !== "agent" || agent.disabled) {
+      res.status(400).json({ error: "Choose an active field-agent account." });
+      return;
+    }
+  }
+  const farmer = await findRecord<Farmer>("farmers", String(req.params.farmerId));
+  if (!farmer) {
+    res.status(404).json({ error: "Farmer not found." });
+    return;
+  }
+  const updated = await updateRecordBy<Farmer>(
+    "farmers",
+    (item) => item.id === farmer.id,
+    { registeredByAgentId: typeof agentId === "string" ? agentId : null }
+  );
+  res.json(updated);
 });
 
 apiRouter.get("/plots", authenticate, async (req, res) => {
@@ -127,8 +182,16 @@ apiRouter.get("/plots", authenticate, async (req, res) => {
   }
   if (req.user.role === "buyer") {
     const availableBatchIds = new Set((await listRecords<HarvestBatch>("batches"))
-      .filter((batch) => ["Forecasted", "Harvested"].includes(batch.status)).map((batch) => batch.farmPlotId));
+      .filter((batch) => isMarketplaceVisible(batch) && ["Forecasted", "Harvested"].includes(batch.status))
+      .map((batch) => batch.farmPlotId));
     res.json(plots.filter((plot) => availableBatchIds.has(plot.id)));
+    return;
+  }
+  if (req.user.role === "agent") {
+    const assignedFarmerIds = new Set((await listRecords<Farmer>("farmers"))
+      .filter((farmer) => isFarmerAssignedToAgent(farmer, req.user!.uid)).map((farmer) => farmer.id));
+    res.json(plots.filter((plot) => assignedFarmerIds.has(plot.farmerId) &&
+      (!farmerId || plot.farmerId === farmerId)));
     return;
   }
   res.json(farmerId ? plots.filter((plot) => plot.farmerId === farmerId) : plots);
@@ -150,6 +213,10 @@ apiRouter.post("/plots", authenticate, async (req, res) => {
     res.status(403).json({ error: "You can only add plots to your own profile." });
     return;
   }
+  if (req.user.role === "agent" && !isFarmerAssignedToAgent(plotFarmer, req.user.uid)) {
+    res.status(403).json({ error: "You can only add plots for farmers assigned to you." });
+    return;
+  }
   await insertRecord("plots", plot);
   res.status(201).json(plot);
 });
@@ -169,8 +236,16 @@ apiRouter.get("/batches", authenticate, async (req, res) => {
     const ownFarmer = (await listRecords<Farmer>("farmers")).find((farmer) => farmer.authUid === req.user!.uid || farmer.id === req.user!.uid);
     batches = ownFarmer ? batches.filter((batch) => batch.farmerId === ownFarmer.id) : [];
   }
-  else if (req.user.role === "buyer") batches = batches.filter((batch) => ["Forecasted", "Harvested"].includes(batch.status));
-  if (typeof farmerId === "string" && ["agent", "admin"].includes(String(req.user.role))) batches = batches.filter((batch) => batch.farmerId === farmerId);
+  else if (req.user.role === "buyer") {
+    batches = batches.filter((batch) => isMarketplaceVisible(batch) && ["Forecasted", "Harvested"].includes(batch.status));
+  } else if (req.user.role === "agent") {
+    const assignedFarmerIds = new Set((await listRecords<Farmer>("farmers"))
+      .filter((farmer) => isFarmerAssignedToAgent(farmer, req.user!.uid)).map((farmer) => farmer.id));
+    batches = batches.filter((batch) => assignedFarmerIds.has(batch.farmerId));
+  }
+  if (typeof farmerId === "string" && ["agent", "admin"].includes(String(req.user.role))) {
+    batches = batches.filter((batch) => batch.farmerId === farmerId);
+  }
   if (typeof cropType === "string") batches = batches.filter((batch) => batch.cropType === cropType);
   if (typeof status === "string") batches = batches.filter((batch) => batch.status === status);
   if (typeof district === "string") {
@@ -198,7 +273,7 @@ apiRouter.post("/batches", authenticate, async (req, res) => {
   }
   const input = {
     ...req.body,
-    batchId: req.body.batchId || `CAM-${randomUUID().slice(0, 8).toUpperCase()}`,
+    batchId: createBatchId(),
     timestamp: req.body.timestamp || new Date().toISOString()
   };
   const batch = parseOrRespond(harvestBatchSchema, input, res);
@@ -222,12 +297,20 @@ apiRouter.post("/batches", authenticate, async (req, res) => {
       res.status(400).json({ error: "Farmers can only create forecasted or harvested listings." });
       return;
     }
-    batch.verifiedByAgentId = undefined;
+    delete batch.verifiedByAgentId;
   }
-  if (!(await findRecord<Farmer>("farmers", batch.farmerId))) {
+  const batchFarmer = await findRecord<Farmer>("farmers", batch.farmerId);
+  if (!batchFarmer) {
     res.status(404).json({ error: "Farmer not found." });
     return;
   }
+  if (req.user.role === "agent" && !isFarmerAssignedToAgent(batchFarmer, req.user.uid)) {
+    res.status(403).json({ error: "You can only create listings for farmers assigned to you." });
+    return;
+  }
+  batch.listingReviewStatus = "Pending";
+  batch.listingReviewNote = "";
+  batch.listingReviewedAt = "";
   const plot = await findRecord<FarmPlot>("plots", batch.farmPlotId);
   if (!plot) {
     res.status(404).json({ error: "Farm plot not found." });
@@ -246,6 +329,129 @@ apiRouter.post("/batches", authenticate, async (req, res) => {
   }
   await insertRecord("batches", batch);
   res.status(201).json(batch);
+});
+
+apiRouter.patch("/batches/:batchId", authenticate, async (req, res) => {
+  if (!req.user || !["farmer", "agent", "admin"].includes(String(req.user.role))) {
+    res.status(403).json({ error: "Farmer, assigned field-agent, or administrator access is required." });
+    return;
+  }
+  const batches = await listRecords<HarvestBatch>("batches");
+  const existing = batches.find((item) => item.batchId === req.params.batchId);
+  if (!existing) {
+    res.status(404).json({ error: "Produce listing not found." });
+    return;
+  }
+  if (!["Forecasted", "Harvested"].includes(existing.status)) {
+    res.status(409).json({ error: "Only forecasted or harvested listings can be corrected; closed batches are read-only." });
+    return;
+  }
+  const farmer = await findRecord<Farmer>("farmers", existing.farmerId);
+  if (!farmer) {
+    res.status(404).json({ error: "Farmer not found." });
+    return;
+  }
+  if (req.user.role === "farmer" && farmer.authUid !== req.user.uid && farmer.id !== req.user.uid) {
+    res.status(403).json({ error: "You can only edit your own produce listings." });
+    return;
+  }
+  if (req.user.role === "agent" && !isFarmerAssignedToAgent(farmer, req.user.uid)) {
+    res.status(403).json({ error: "You can only edit listings for farmers assigned to you." });
+    return;
+  }
+  if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+    res.status(400).json({ error: "Provide listing fields to update." });
+    return;
+  }
+  const editableFields = ["cropType", "weightKg", "moistureContentPercent", "qualityGrade", "status", "availabilityMode"] as const;
+  const changes = Object.fromEntries(editableFields
+    .filter((field) => Object.hasOwn(req.body, field))
+    .map((field) => [field, req.body[field]]));
+  if (Object.keys(changes).length === 0) {
+    res.status(400).json({ error: "Provide at least one supported listing field to update." });
+    return;
+  }
+  const parsed = parseOrRespond(harvestBatchSchema, {
+    ...existing,
+    ...changes,
+    batchId: existing.batchId,
+    farmerId: existing.farmerId,
+    farmPlotId: existing.farmPlotId,
+    verifiedByAgentId: existing.verifiedByAgentId,
+    listingReviewStatus: "Pending",
+    listingReviewNote: "",
+    listingReviewedAt: ""
+  }, res);
+  if (!parsed) return;
+  if (
+    (parsed.availabilityMode === "PRE_HARVEST" && parsed.status !== "Forecasted") ||
+    (parsed.availabilityMode === "HUB_STOCKED" && parsed.status !== "Harvested")
+  ) {
+    res.status(400).json({ error: "Pre-harvest listings must be forecasted; hub-stocked listings must be harvested." });
+    return;
+  }
+  if (parsed.availabilityMode === "PRE_HARVEST") {
+    const plot = await findRecord<FarmPlot>("plots", existing.farmPlotId);
+    const expectedHarvestDate = plot ? Date.parse(plot.expectedHarvestDate) : Number.NaN;
+    if (!plot || !Number.isFinite(expectedHarvestDate) || expectedHarvestDate <= Date.now()) {
+      res.status(400).json({ error: "A pre-harvest listing requires a future expected harvest date on its farm plot." });
+      return;
+    }
+  }
+  const reservedKg = reservedQuantityForBatch(
+    existing.batchId,
+    existing.weightKg,
+    await listRecords<Order>("orders")
+  );
+  if (parsed.weightKg < reservedKg) {
+    res.status(409).json({ error: `The corrected weight cannot be less than ${reservedKg} kg already reserved for accepted orders.` });
+    return;
+  }
+  const updated = await updateRecordBy<HarvestBatch>(
+    "batches",
+    (item) => item.batchId === existing.batchId,
+    {
+      ...parsed,
+      listingReviewStatus: "Pending",
+      listingReviewNote: "",
+      listingReviewedAt: ""
+    }
+  );
+  res.json(updated);
+});
+
+apiRouter.patch("/batches/:batchId/review", authenticate, async (req, res) => {
+  if (!requirePriceAdmin(req, res)) return;
+  const status = req.body?.status as HarvestBatch["listingReviewStatus"] | undefined;
+  const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
+  if (status !== "Approved" && status !== "Rejected") {
+    res.status(400).json({ error: "Set listing review status to Approved or Rejected." });
+    return;
+  }
+  if (status === "Rejected" && note.length < 3) {
+    res.status(400).json({ error: "Add a short reason before rejecting a listing." });
+    return;
+  }
+  const batch = (await listRecords<HarvestBatch>("batches"))
+    .find((item) => item.batchId === req.params.batchId);
+  if (!batch) {
+    res.status(404).json({ error: "Produce listing not found." });
+    return;
+  }
+  if (!["Forecasted", "Harvested"].includes(batch.status)) {
+    res.status(409).json({ error: "Only forecasted or harvested listings can be approved for buyers." });
+    return;
+  }
+  const updated = await updateRecordBy<HarvestBatch>(
+    "batches",
+    (item) => item.batchId === batch.batchId,
+    {
+      listingReviewStatus: status,
+      listingReviewNote: status === "Rejected" ? note : "",
+      listingReviewedAt: new Date().toISOString()
+    }
+  );
+  res.json(updated);
 });
 
 apiRouter.get("/batches/:batchId/traceability", authenticate, async (req, res) => {
@@ -270,7 +476,11 @@ apiRouter.get("/batches/:batchId/traceability", authenticate, async (req, res) =
     res.status(403).json({ error: "You can only view your own batch provenance." });
     return;
   }
-  if (req.user.role === "buyer" && !["Forecasted", "Harvested"].includes(batch.status)) {
+  if (req.user.role === "agent" && !isFarmerAssignedToAgent(farmer, req.user.uid)) {
+    res.status(403).json({ error: "You can only view traceability for farmers assigned to you." });
+    return;
+  }
+  if (req.user.role === "buyer" && (!isMarketplaceVisible(batch) || !["Forecasted", "Harvested"].includes(batch.status))) {
     const orders = await listRecords<Order>("orders");
     const hasOrder = orders.some((order) => order.buyerId === req.user!.uid && order.batchIds.includes(batch.batchId));
     if (!hasOrder) {
@@ -284,27 +494,36 @@ apiRouter.get("/batches/:batchId/traceability", authenticate, async (req, res) =
 
 apiRouter.get("/market/prices", async (req, res) => {
   let prices = await listRecords<MarketPrice & { id: string }>("prices");
-  if (typeof req.query.district === "string") prices = prices.filter((price) => price.district === req.query.district);
+  if (typeof req.query.district === "string") prices = marketPricesForDistrict(prices, req.query.district);
   if (typeof req.query.cropType === "string") prices = prices.filter((price) => price.cropType === req.query.cropType);
   res.json(prices);
 });
 
 apiRouter.put("/market/prices", authenticate, async (req, res) => {
   if (!requirePriceAdmin(req, res)) return;
-  const input = req.body as Partial<MarketPrice>;
+  const input = req.body as Partial<MarketPrice> & { scope?: MarketPriceScope };
   if (
     !SUPPORTED_CROPS.includes(input.cropType as (typeof SUPPORTED_CROPS)[number]) ||
     typeof input.district !== "string" || !input.district.trim() ||
+    (input.scope !== undefined && input.scope !== "district" && input.scope !== "national") ||
     typeof input.farmGatePriceGHS !== "number" || input.farmGatePriceGHS <= 0 ||
     typeof input.marketPriceGHS !== "number" || input.marketPriceGHS <= 0
   ) {
-    res.status(400).json({ error: "Provide cropType, district and positive farm-gate and market prices." });
+    res.status(400).json({ error: "Provide a supported crop, district or national scope, and positive farm-gate and market prices." });
     return;
   }
+  const inputDistrict = input.district.trim();
+  const scope = input.scope ?? (inputDistrict.toLowerCase() === NATIONAL_MARKET_DISTRICT.toLowerCase() ? "national" : "district");
+  if (scope === "district" && inputDistrict.toLowerCase() === NATIONAL_MARKET_DISTRICT.toLowerCase()) {
+    res.status(400).json({ error: "Use national scope for the National benchmark." });
+    return;
+  }
+  const district = scope === "national" ? NATIONAL_MARKET_DISTRICT : inputDistrict;
   const price = {
-    id: `${input.cropType}_${input.district}`.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
+    id: `${input.cropType}_${district}`.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
     cropType: input.cropType as MarketPrice["cropType"],
-    district: input.district.trim(),
+    district,
+    scope,
     farmGatePriceGHS: input.farmGatePriceGHS,
     marketPriceGHS: input.marketPriceGHS,
     updatedAt: new Date().toISOString()
@@ -361,8 +580,12 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
     res.status(404).json({ error: "One or more selected batches were not found." });
     return;
   }
+  if ((selected as HarvestBatch[]).some((batch) => !isMarketplaceVisible(batch))) {
+    res.status(409).json({ error: "One or more selected listings are awaiting administrator approval or were rejected." });
+    return;
+  }
   const unavailableHarvest = (selected as HarvestBatch[]).find((batch) =>
-    batch.status !== "Forecasted" && batch.status !== "Harvested"
+    !isMarketplaceVisible(batch) || (batch.status !== "Forecasted" && batch.status !== "Harvested")
   );
   if (unavailableHarvest) {
     res.status(409).json({ error: `Batch ${unavailableHarvest.batchId} is not available for a buyer order.` });
@@ -407,10 +630,10 @@ apiRouter.post("/orders", authenticate, async (req, res) => {
   }
   const priceRecords = await Promise.all(batchRecords.map(async (batch) => {
     const farmer = await findRecord<Farmer>("farmers", batch.farmerId);
-    return marketPrices.find((item) => item.cropType === batch.cropType && item.district === farmer?.district);
+    return marketPriceForDistrict(marketPrices, batch.cropType, farmer?.district || "");
   }));
   if (priceRecords.some((price) => !price)) {
-    res.status(409).json({ error: "A market price is not available for a selected batch's district and crop." });
+    res.status(409).json({ error: "A district price or national benchmark is not available for a selected batch's crop." });
     return;
   }
   const activeOrders = await listRecords<Order>("orders");
@@ -500,8 +723,24 @@ apiRouter.get("/fertilizer-orders", authenticate, async (req, res) => {
     res.status(403).json({ error: "Farmer or field-agent access is required." });
     return;
   }
+  const farmers = await listRecords<Farmer>("farmers");
+  const requests = orders.map((order) => {
+    const farmer = farmers.find((item) => item.id === order.farmerId);
+    return { ...order, farmerName: farmer?.fullName, district: farmer?.district };
+  });
+  if (req.user.role === "agent") {
+    const assignedFarmerIds = new Set(farmers.filter((farmer) =>
+      isFarmerAssignedToAgent(farmer, req.user!.uid)
+    ).map((farmer) => farmer.id));
+    const scopedRequests = requests.filter((order) =>
+      assignedFarmerIds.has(order.farmerId) && (!order.agentId || order.agentId === req.user!.uid)
+    );
+    const farmerId = typeof req.query.farmerId === "string" ? req.query.farmerId : undefined;
+    res.json(farmerId ? scopedRequests.filter((order) => order.farmerId === farmerId) : scopedRequests);
+    return;
+  }
   const farmerId = typeof req.query.farmerId === "string" ? req.query.farmerId : undefined;
-  res.json(farmerId ? orders.filter((order) => order.farmerId === farmerId) : orders);
+  res.json(farmerId ? requests.filter((order) => order.farmerId === farmerId) : requests);
 });
 
 apiRouter.post("/fertilizer-orders", authenticate, async (req, res) => {
@@ -509,8 +748,8 @@ apiRouter.post("/fertilizer-orders", authenticate, async (req, res) => {
     res.status(403).json({ error: "Farmer or field-agent access is required." });
     return;
   }
-  const { farmerId, bagsQuantity, seasonalWindow, agentId } = req.body as {
-    farmerId?: string; bagsQuantity?: number; seasonalWindow?: string; agentId?: string;
+  const { farmerId, bagsQuantity, seasonalWindow } = req.body as {
+    farmerId?: string; bagsQuantity?: number; seasonalWindow?: string;
   };
   if (!farmerId || !Number.isInteger(bagsQuantity) || Number(bagsQuantity) <= 0 || !seasonalWindow?.trim()) {
     res.status(400).json({ error: "Provide farmerId, a positive integer bagsQuantity, and seasonalWindow." });
@@ -523,14 +762,19 @@ apiRouter.post("/fertilizer-orders", authenticate, async (req, res) => {
     res.status(403).json({ error: "You can only request fertilizer for your own farmer profile." });
     return;
   }
-  if (!(await findRecord<Farmer>("farmers", farmerId))) {
+  const farmer = await findRecord<Farmer>("farmers", farmerId);
+  if (!farmer) {
     res.status(404).json({ error: "Farmer not found." });
+    return;
+  }
+  if (req.user.role === "agent" && !isFarmerAssignedToAgent(farmer, req.user.uid)) {
+    res.status(403).json({ error: "You can only request fertilizer for farmers assigned to you." });
     return;
   }
   const order: CircularFertilizerOrder = {
     id: newId("fert"),
     farmerId,
-    agentId,
+    ...(req.user.role === "agent" ? { agentId: req.user.uid } : {}),
     bagsQuantity: Number(bagsQuantity),
     discountApplied: true,
     seasonalWindow: seasonalWindow.trim(),
@@ -540,13 +784,64 @@ apiRouter.post("/fertilizer-orders", authenticate, async (req, res) => {
   res.status(201).json(order);
 });
 
+apiRouter.patch("/fertilizer-orders/:orderId/status", authenticate, async (req, res) => {
+  if (!req.user || req.user.role !== "admin") {
+    res.status(403).json({ error: "Only administrators can confirm or update fertilizer requests." });
+    return;
+  }
+  const status = req.body?.status as CircularFertilizerOrder["status"] | undefined;
+  if (!status || !["Approved", "Dispatched", "Delivered"].includes(status)) {
+    res.status(400).json({ error: "Provide a valid fertilizer request status." });
+    return;
+  }
+
+  const orderId = typeof req.params.orderId === "string" ? req.params.orderId : undefined;
+  if (!orderId) {
+    res.status(400).json({ error: "Provide a valid fertilizer request ID." });
+    return;
+  }
+  const order = await findRecord<CircularFertilizerOrder>("fertilizerOrders", orderId);
+  if (!order) {
+    res.status(404).json({ error: "Fertilizer request not found." });
+    return;
+  }
+  if (!isValidFertilizerStatusTransition(order.status, status)) {
+    res.status(409).json({ error: `A request can only move from ${order.status} to its next step.` });
+    return;
+  }
+
+  const timestamp = new Date().toISOString();
+  const updated = await updateRecordBy<CircularFertilizerOrder>(
+    "fertilizerOrders",
+    (item) => item.id === order.id && item.status === order.status,
+    {
+      status,
+      ...(status === "Approved" ? { approvedAt: timestamp } : {}),
+      ...(status === "Dispatched" ? { dispatchedAt: timestamp } : {}),
+      ...(status === "Delivered" ? { deliveredAt: timestamp } : {})
+    }
+  );
+  if (!updated) {
+    res.status(409).json({ error: "This fertilizer request was updated by someone else. Refresh and try again." });
+    return;
+  }
+  res.json(updated);
+});
+
 apiRouter.get("/agent-visits", authenticate, async (req, res) => {
   if (!req.user || !["admin", "agent"].includes(String(req.user.role))) {
     res.status(403).json({ error: "Field-agent or administrator access is required." });
     return;
   }
-  const visits = await listRecords<{ id: string; status: string; phoneNumber: string }>("agentVisits");
-  res.json(req.user.role === "admin" ? visits : visits.filter((visit) => visit.status === "Requested"));
+  const visits = await listRecords<{ id: string; status: string; phoneNumber: string; farmerId?: string }>("agentVisits");
+  if (req.user.role === "admin") {
+    res.json(visits);
+    return;
+  }
+  const assignedFarmerIds = new Set((await listRecords<Farmer>("farmers"))
+    .filter((farmer) => isFarmerAssignedToAgent(farmer, req.user!.uid)).map((farmer) => farmer.id));
+  res.json(visits.filter((visit) => visit.status === "Requested" &&
+    visit.farmerId && assignedFarmerIds.has(visit.farmerId)));
 });
 
 apiRouter.post("/agent-visits", authenticate, async (req, res) => {
@@ -655,6 +950,11 @@ apiRouter.patch("/batches/:batchId/status", authenticate, async (req, res) => {
     const existing = (await listRecords<HarvestBatch>("batches")).find((item) => item.batchId === req.params.batchId);
     if (existing?.verifiedByAgentId !== req.user.uid) {
       res.status(403).json({ error: "Agents can only update batches they verified." });
+      return;
+    }
+    const farmer = existing && await findRecord<Farmer>("farmers", existing.farmerId);
+    if (!farmer || !isFarmerAssignedToAgent(farmer, req.user.uid)) {
+      res.status(403).json({ error: "You can only update batches for farmers assigned to you." });
       return;
     }
   }

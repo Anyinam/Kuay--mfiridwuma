@@ -3,6 +3,18 @@
     "name": "Circular Agent",
     "slug": "circular-agent",
     "orientation": "portrait",
-    "plugins": ["@react-native-firebase/app"]
+    "plugins": [
+      "@react-native-firebase/app",
+      "@react-native-firebase/app-check",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow the Circular Agent app to select crop and harvest photos for farmer assessments.",
+          "cameraPermission": "Allow the Circular Agent app to take crop and harvest photos for farmer assessments.",
+          "microphonePermission": false,
+          "granularPermissions": ["photo"]
+        }
+      ]
+    ]
   }
 }

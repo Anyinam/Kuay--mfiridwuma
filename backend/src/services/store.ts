@@ -114,6 +114,10 @@ export function insertRecord<T extends object>(
       return record;
     }
     const database = await load();
+    const id = documentId(record);
+    if (database[collection].some((item) => documentId(item) === id)) {
+      throw new Error(`A record with ID ${id} already exists in ${collection}.`);
+    }
     database[collection].push(record as RecordData);
     await save(database);
     return record;

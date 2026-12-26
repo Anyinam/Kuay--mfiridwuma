@@ -10,3 +10,4 @@ export const GHANA_DISTRICTS = [
 
 export const SUPPORTED_CROPS = ["Maize", "Cassava", "Soybeans", "Tomatoes", "Peppers"] as const;
 export const SUPPORTED_LANGUAGES = ["twi", "ewe", "ga", "hausa", "en"] as const;
+export const NATIONAL_MARKET_DISTRICT = "National";

@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { User } from "firebase/auth";
 import type { Farmer, FarmPlot, FulfillmentOption, HarvestBatch, MarketPrice, Order, WeatherAdvisory } from "@circular/shared";
+import { isNationalMarketPrice, marketPriceForDistrict } from "@circular/shared";
 import { api } from "../lib/api";
 import { firebaseConfigured, getFirebaseAuth } from "../lib/firebase";
 
@@ -108,10 +109,19 @@ export default function Page() {
   }, [loadWorkspace, reloadPublic]);
 
   const listings = useMemo(() => batches
-    .filter((batch) => (batch.status === "Forecasted" || batch.status === "Harvested") && (batch.availableKg ?? batch.weightKg) >= 15)
+    .filter((batch) =>
+      (!batch.listingReviewStatus || batch.listingReviewStatus === "Approved") &&
+      (batch.status === "Forecasted" || batch.status === "Harvested") &&
+      (batch.availableKg ?? batch.weightKg) >= 15
+    )
     .map((batch) => {
       const farmer = farmers.find((item) => item.id === batch.farmerId);
-      return { ...batch, farmer, plot: plots.find((plot) => plot.id === batch.farmPlotId), price: prices.find((price) => price.cropType === batch.cropType && price.district === farmer?.district) };
+      return {
+        ...batch,
+        farmer,
+        plot: plots.find((plot) => plot.id === batch.farmPlotId),
+        price: marketPriceForDistrict(prices, batch.cropType, farmer?.district || "")
+      };
     }), [batches, farmers, plots, prices]);
 
   async function submitAuth(event: React.FormEvent) {
@@ -272,9 +282,9 @@ export default function Page() {
       {role === "buyer" && <div className="mx-auto max-w-7xl px-5 pb-12">
         {loading && <p className="py-10 text-slate-600">Loading your workspace…</p>}
         {!loading && view === "Marketplace" && <section className="py-6">
-          <div className="mb-6 rounded-2xl bg-emerald-950 p-7 text-white"><h1 className="text-3xl font-black">Verified Ghanaian supply</h1><p className="mt-2 text-emerald-100">Live forecasts and harvested produce backed by farm-level traceability.</p></div>
+          <div className="mb-6 rounded-2xl bg-emerald-950 p-7 text-white"><h1 className="text-3xl font-black">Verified Ghanaian supply</h1><p className="mt-2 text-emerald-100">Live forecasts and harvested produce backed by farm-level traceability.</p><p className="mt-2 text-sm text-emerald-100">Available quantities exclude produce reserved for accepted buyer orders.</p></div>
           <div className="overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[850px] text-left"><thead className="bg-emerald-50"><tr>{["Crop / batch", "District", "Available", "Availability", "Grade", "Market price", "Actions"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
-          {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{(item.availableKg ?? item.weightKg).toLocaleString()} kg</td><td className="p-3">{item.availabilityMode === "PRE_HARVEST" || item.status === "Forecasted" ? `Pre-harvest · expected ${item.plot?.expectedHarvestDate || "date not recorded"}` : "Hub stock"}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? `GHS ${item.price.marketPriceGHS.toFixed(2)}/kg` : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button><button onClick={() => openOrderForm(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button></td></tr>)}
+          {listings.map((item) => <tr key={item.batchId} className="border-t"><td className="p-3 font-bold">{item.cropType}<small className="block text-slate-500">{item.batchId}</small></td><td className="p-3">{item.farmer?.district || "—"}, {item.farmer?.region || "—"}</td><td className="p-3">{(item.availableKg ?? item.weightKg).toLocaleString()} kg</td><td className="p-3">{item.availabilityMode === "PRE_HARVEST" || item.status === "Forecasted" ? `Pre-harvest · expected ${item.plot?.expectedHarvestDate || "date not recorded"}` : "Hub stock"}</td><td className="p-3">{item.qualityGrade}</td><td className="p-3">{item.price ? <><span>GHS {item.price.marketPriceGHS.toFixed(2)}/kg</span>{isNationalMarketPrice(item.price) && <small className="block text-amber-800">National benchmark (fallback)</small>}</> : "Price not published"}</td><td className="p-3"><button onClick={() => setSelected(item)} className="rounded border px-3 py-2 font-bold text-emerald-900">Traceability</button><button onClick={() => openOrderForm(item)} className="ml-2 rounded bg-emerald-700 px-3 py-2 font-bold text-white">Request supply</button></td></tr>)}
           </tbody></table>{!listings.length && <p className="p-8 text-slate-500">No live supply listings yet. New agent-verified and farmer forecasts appear here automatically.</p>}</div>
         </section>}
         {!loading && view === "Orders" && role === "buyer" && <section className="py-6"><h2 className="text-2xl font-black">My order requests</h2>
@@ -288,7 +298,7 @@ export default function Page() {
         <dl className="mt-5 grid grid-cols-2 gap-3 text-sm"><dt className="font-bold">Farmer</dt><dd>{chosenFarmer?.fullName || chosen.farmerId}</dd><dt className="font-bold">Region / district</dt><dd>{chosenFarmer?.region} / {chosenFarmer?.district}</dd><dt className="font-bold">Community</dt><dd>{chosenFarmer?.community}</dd><dt className="font-bold">Verified agent</dt><dd>{chosen.verifiedByAgentId || "Not recorded"}</dd><dt className="font-bold">Weight / grade</dt><dd>{chosen.weightKg}kg · {chosen.qualityGrade}</dd><dt className="font-bold">Moisture</dt><dd>{chosen.moistureContentPercent}%</dd><dt className="font-bold">Fertilizer applied</dt><dd>{chosenPlot?.fertilizerApplied ? "Yes" : "Not recorded"}</dd><dt className="font-bold">GPS polygon</dt><dd>{chosenPlot?.gpsCoordinates.map((point) => `${point.lat}, ${point.lng}`).join("; ") || "Not recorded"}</dd></dl>
       </section></div>}
       {orderListing && <div className="fixed inset-0 z-30 grid place-items-center bg-slate-950/60 p-4" role="dialog" aria-modal="true"><form onSubmit={createOrder} className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl bg-white p-6">
-        <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-black text-emerald-700">SUPPLY REQUEST</p><h2 className="text-2xl font-black">{orderListing.cropType} · {orderListing.batchId}</h2><p className="mt-1 text-sm text-slate-600">{(orderListing.availableKg ?? orderListing.weightKg).toLocaleString()} kg currently available · GHS {orderListing.price?.marketPriceGHS.toFixed(2)}/kg reference price</p></div><button type="button" onClick={() => setOrderListing(null)} className="rounded-lg border px-3 py-2">Close</button></div>
+        <div className="flex items-start justify-between gap-4"><div><p className="text-xs font-black text-emerald-700">SUPPLY REQUEST</p><h2 className="text-2xl font-black">{orderListing.cropType} · {orderListing.batchId}</h2><p className="mt-1 text-sm text-slate-600">{(orderListing.availableKg ?? orderListing.weightKg).toLocaleString()} kg currently available · GHS {orderListing.price?.marketPriceGHS.toFixed(2)}/kg reference price{orderListing.price && isNationalMarketPrice(orderListing.price) ? " (national benchmark fallback)" : ""}</p></div><button type="button" onClick={() => setOrderListing(null)} className="rounded-lg border px-3 py-2">Close</button></div>
         {error && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-sm text-red-800">{error}</p>}
         <label className="mt-5 block text-sm font-bold">Quantity (kg)<input className={fieldClass} type="number" min="15" max={orderListing.availableKg ?? orderListing.weightKg} step="0.1" value={orderForm.quantityKg} onChange={(event) => setOrderForm({ ...orderForm, quantityKg: event.target.value })} required /></label>
         {Number(orderForm.quantityKg) > 200 && Number(orderForm.quantityKg) < 1000 && <p className="mt-2 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Orders from 201–999 kg need manual review by the market team before confirmation.</p>}
@@ -330,7 +340,7 @@ function Landing({ prices, advisories, mode, setMode, form, setForm, submitAuth,
     </div></section>
     <section className="mx-auto grid max-w-7xl gap-8 px-5 py-14 md:grid-cols-[1fr_420px]">
       <div><p className="text-sm font-black text-emerald-700">HOW IT WORKS</p><h2 className="mt-2 text-3xl font-black text-emerald-950">One market. Every participant.</h2><div className="mt-6 grid gap-4 sm:grid-cols-3">{[["Farmers","List harvests, track buyer interest and check verified local prices."],["Buyers","Find supply by crop and district, then request a traceable order."],["Field agents","Support onboarding, farm records, grading and offline field work."]].map(([title,desc])=><article key={title} className="rounded-xl border bg-white p-5"><h3 className="font-black text-emerald-950">{title}</h3><p className="mt-2 text-sm leading-relaxed text-slate-600">{desc}</p></article>)}</div>
-        <div id="market-updates" className="mt-12 scroll-mt-6"><h2 className="text-2xl font-black text-emerald-950">Market prices</h2><p className="mt-1 text-sm text-slate-600">Prices are published by the Circular Market team and update across participant apps.</p><div className="mt-4 grid gap-3 sm:grid-cols-2">{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="rounded-xl bg-white p-4 shadow-sm"><strong>{price.cropType} · {price.district}</strong><p className="mt-1">Farm gate GHS {price.farmGatePriceGHS.toFixed(2)}/kg · Market GHS {price.marketPriceGHS.toFixed(2)}/kg</p><small className="text-slate-500">Updated {new Date(price.updatedAt).toLocaleDateString()}</small></article>)}</div>{!prices.length&&<p className="mt-3 text-slate-500">District prices will appear here when the operations team publishes them.</p>}</div>
+        <div id="market-updates" className="mt-12 scroll-mt-6"><h2 className="text-2xl font-black text-emerald-950">Market prices</h2><p className="mt-1 text-sm text-slate-600">District prices are preferred. National benchmarks are clearly marked and used only when a district price is unavailable.</p><div className="mt-4 grid gap-3 sm:grid-cols-2">{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="rounded-xl bg-white p-4 shadow-sm"><strong>{price.cropType} · {isNationalMarketPrice(price) ? "National benchmark" : price.district}</strong><p className="mt-1">Farm gate GHS {price.farmGatePriceGHS.toFixed(2)}/kg · Market GHS {price.marketPriceGHS.toFixed(2)}/kg</p><small className="text-slate-500">Updated {new Date(price.updatedAt).toLocaleDateString()}</small></article>)}</div>{!prices.length&&<p className="mt-3 text-slate-500">District prices will appear here when the operations team publishes them.</p>}</div>
         <div className="mt-10"><h2 className="text-2xl font-black text-emerald-950">Weather & seasonal updates</h2><div className="mt-4 space-y-3">{advisories.map((item)=><article key={item.id} className="rounded-xl border bg-white p-4"><div className="flex justify-between gap-2"><strong>{item.title}</strong><span className="text-xs font-bold text-emerald-800">{item.region} · {item.language}</span></div><p className="mt-2 text-slate-700">{item.message}</p></article>)}</div>{!advisories.length&&<p className="mt-3 text-slate-500">No current public advisories.</p>}</div>
       </div>
       <div id="account" className="scroll-mt-6"><form onSubmit={submitAuth} className="sticky top-6 rounded-2xl bg-white p-6 shadow-lg shadow-emerald-950/5">

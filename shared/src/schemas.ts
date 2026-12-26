@@ -14,7 +14,7 @@ export const farmerSchema = z.object({
   momoNetwork: z.enum(["MTN", "Telecel", "AT"]),
   momoNumber: z.string(),
   onboardingChannel: z.enum(["self-app", "field-agent", "ussd"]),
-  registeredByAgentId: z.string().optional(),
+  registeredByAgentId: z.string().nullable().optional(),
   createdAt: z.string()
 });
 
@@ -35,6 +35,9 @@ export const harvestBatchSchema = z.object({
   farmerId: z.string(),
   farmPlotId: z.string(),
   verifiedByAgentId: z.string().optional(),
+  listingReviewStatus: z.enum(["Pending", "Approved", "Rejected"]).optional(),
+  listingReviewNote: z.string().optional(),
+  listingReviewedAt: z.string().optional(),
   cropType: z.enum(SUPPORTED_CROPS),
   availabilityMode: z.enum(["PRE_HARVEST", "HUB_STOCKED"]).optional(),
   weightKg: z.number().positive(),

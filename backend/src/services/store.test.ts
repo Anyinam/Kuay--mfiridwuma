@@ -40,6 +40,7 @@ test("accepted orders reserve stock, and cancellation releases it", async (t) =>
   });
 
   await insertRecord("batches", batch);
+  await assert.rejects(insertRecord("batches", batch), /already exists in batches/);
   await insertRecord("orders", makeOrder("first", 70));
   assert.ok("order" in await transitionOrder("first", "Accepted"));
 

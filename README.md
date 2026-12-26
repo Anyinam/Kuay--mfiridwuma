@@ -64,9 +64,9 @@ Our aim is to create a transparent, inclusive, and circular agricultural value c
 ### Participants
 
 - **Farmers** register and maintain their own profiles, plots, and supply after phone verification.
-- **Field agents** onboard farmers, add plots, record and verify batches, and operate on behalf of supported communities.
+- **Field agents** onboard farmers, add plots, record batches, and operate only on behalf of farmers currently assigned to them. New agent-onboarded farmers are assigned to that agent; administrators can assign or reassign existing profiles.
 - **Buyers** browse available supply, submit requests, and select pickup or delivery options.
-- **Administrators** review operations, accept or reject orders, publish prices and advisories, and manage agent accounts.
+- **Administrators** review produce listings before buyer publication, assign farmers to agents, accept or reject buyer orders, publish prices and advisories, and manage agent accounts.
 - **Processors and exporters** use the buyer-facing portal to source maize, cassava, soybeans, tomatoes, and peppers when represented by an accepted supply request.
 - **Extension and training partners** can support farmer education using the platform's plots, batches, prices, advisories, and field-agent workflows.
 
@@ -85,13 +85,16 @@ The platform's education approach should combine:
 ### Supply workflow
 
 1. A farmer or field agent creates a verified farmer profile and a farm plot.
-2. The farmer or agent records a forecasted or harvested batch.
-3. Pre-harvest batches remain conditional; hub-stocked batches represent harvested produce.
-4. Buyers browse suitable supply and submit an order request for at least 15 kg.
-5. The platform applies buyer-tier and stock-reservation rules.
-6. An administrator accepts or rejects the request.
-7. Acceptance reserves quantity; rejection or cancellation releases the reservation.
-8. Fulfillment and delivery status are updated until pickup or delivery is recorded.
+2. The farmer or assigned agent records a forecasted or harvested batch. The backend generates a unique batch ID.
+3. New and corrected batches enter administrator review and are hidden from buyers until approved. Existing listings are grandfathered as already published.
+4. Pre-harvest batches remain conditional; hub-stocked batches represent harvested produce.
+5. Buyers browse approved supply and submit an order request for at least 15 kg.
+6. The platform applies buyer-tier and stock-reservation rules.
+7. An administrator accepts or rejects the buyer request.
+8. Acceptance reserves quantity; rejection or cancellation releases the reservation.
+9. Fulfillment and delivery status are updated until pickup or delivery is recorded.
+
+Farmers and their currently assigned agents can correct crop, weight, moisture, grade, and availability details. Any correction returns the listing to pending review, so it must be approved again before buyers can see it. Administrators can correct, approve, or reject listings; a rejection requires a reason that is shown to the farmer and assigned agent.
 
 The pilot supports the following order tiers:
 
@@ -107,12 +110,13 @@ The circular-processing service allocates 20% of eligible export-grade batches t
 
 ### Service and role boundaries
 
-- Public market prices, published advisories, and redacted farmer profiles are available without private authentication data.
+- Public market prices and published advisories are available without sign-in. Authenticated buyers see redacted profiles only for farmers with visible listings.
 - Private farmer records, plots, batches, and orders require Firebase identity tokens and role checks.
 - Farmers are limited to their own records.
-- Agents may onboard farmers and record field operations.
+- Agents may onboard farmers and record field operations only for farmers assigned to them. This restriction is enforced by the API for farmer profiles, plots, batches, traceability, and fertilizer requests.
 - Buyers may browse and request supply but cannot publish agricultural records or administer agents.
-- Administrators manage orders, prices, advisories, and agent accounts.
+- Buyers see legacy listings and administrator-approved listings only; pending and rejected listings cannot be ordered.
+- Administrators manage orders, listing review, farmer-to-agent assignments, prices, advisories, and agent accounts.
 
 ## System architecture
 
@@ -135,23 +139,34 @@ Implemented MVP workflows include:
 - farmer, plot, forecasted batch, and harvested batch records;
 - public market prices and advisories;
 - buyer order requests and administrator acceptance/rejection;
+- unique server-generated produce batch IDs and administrator listing approval before marketplace visibility;
+- farmer and assigned-agent listing corrections that return approved listings to review;
+- administrator controls for assigning or reassigning farmers to field agents;
 - quantity reservation and tier rules;
 - traceability lookups;
 - USSD menu entry points;
 - agent offline queue synchronization;
 - Firebase AI-assisted general farmer guidance using published advisories as context;
-- Firebase AI Logic multimodal crop-photo diagnostics and harvest-photo pre-grading;
+- Firebase AI Logic multimodal crop-photo diagnostics and harvest-photo pre-grading in both the Farmer and Agent apps;
+- district-specific prices with clearly labeled national benchmark fallback, editable by administrators;
+- fertilizer requests that field agents can create on behalf of farmers and track through confirmation, dispatch, and farmer receipt, with the same controls in the Admin Console;
 - circular processing allocation calculations; and
 - district and language-aware advisory data structures.
 
 ### Phase 1: Crop-photo diagnostics and harvest pre-grading
 
-The Farmer app exposes two Firebase AI Logic (Gemini) image-assessment functions from `farmer-app/src/aiAdvice.ts`:
+The Farmer app exposes two Firebase AI Logic (Gemini) image-assessment functions from `farmer-app/src/aiAdvice.ts`; field agents have the same camera/gallery workflows in **Crop photo tools** and can use them for a selected farmer with consent:
 
 - `diagnoseCropPhoto({ crop, note?, image })` returns a structured `CropDiagnosticResult` with the likely issue, confidence, observed symptoms, practical immediate steps, and whether to escalate to a field agent.
 - `preGradeHarvestPhoto({ crop, estimatedWeightKg?, image })` returns a structured `ProducePreGradeResult` with a visual grade, quality notes, shelf-life urgency, buyer-facing summary, and recommended next action.
 
-Both accept an `ImageInput` containing base64-encoded JPEG, PNG, or WebP data. The app requests JSON from the image-capable `gemini-2.5-flash` model. Pre-grading is only a visual farm-gate estimate; unclear photos default to grade B and note poor image quality. These assessments are guidance, not a substitute for field-agent or extension-officer review.
+Both accept an `ImageInput` containing base64-encoded JPEG, PNG, or WebP data. The Farmer app's **AI Advice** screen and the Agent app's **Crop photo tools** can capture a photo or select one from the device. The app requests JSON from the image-capable `gemini-2.5-flash` model. Pre-grading is only a visual farm-gate estimate; unclear photos default to grade B and note poor image quality. These assessments are guidance, not a substitute for extension-officer review.
+
+The Agent app's web build also needs `EXPO_PUBLIC_RECAPTCHA_ENTERPRISE_SITE_KEY` in its Expo environment for Firebase App Check, in addition to the Firebase settings used for sign-in.
+
+Administrators can edit published price values in place. Prices are published per crop and district; a national benchmark is used only where that crop has no district price and is labeled as a fallback in the farmer and buyer apps. All displayed prices are GHS per kg. Farmers can request fertilizer for themselves, and field agents can request it only for farmers assigned to them. Only administrators can confirm requests, record dispatch, and mark receipt; pending requests refresh while the Admin Console is open. Status changes follow `Pending → Approved → Dispatched → Delivered`, and delivered requests record a timestamp.
+
+Farmer listings show the original batch weight alongside its unreserved availability. The Buyer marketplace shows the remaining available quantity after accepted order allocations are reserved.
 
 Example camera/gallery integration (the snippet assumes `expo-image-picker` is installed; otherwise pass the same `ImageInput` shape from your image source):
 

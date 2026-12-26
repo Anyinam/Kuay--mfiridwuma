@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import type { Order, MarketPrice, WeatherAdvisory } from "@circular/shared";
+import type { AvailabilityMode, CircularFertilizerOrder, CropType, Farmer, HarvestBatch, MarketPrice, MarketPriceScope, Order, WeatherAdvisory } from "@circular/shared";
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
@@ -11,12 +11,21 @@ import {
   type User
 } from "firebase/auth";
 import { SUPPORTED_CROPS } from "@circular/shared";
+import { isNationalMarketPrice, NATIONAL_MARKET_DISTRICT } from "@circular/shared";
 import { api } from "../lib/api";
 import { firebaseConfigured, getFirebaseAuth } from "../lib/firebase";
 
-type Section = "Operations" | "Prices" | "Advisories" | "Agents";
+type Section = "Operations" | "Prices" | "Advisories" | "Agents" | "Fertilizer" | "Listings";
 type AdminOrder = Order & { buyerName?: string; createdAt?: string };
+type AdminFertilizerOrder = CircularFertilizerOrder & { farmerName?: string; district?: string };
 type Agent = { uid: string; email?: string; displayName?: string; disabled: boolean; createdAt?: string };
+type ListingEditForm = {
+  cropType: CropType;
+  weightKg: string;
+  moistureContentPercent: string;
+  qualityGrade: HarvestBatch["qualityGrade"];
+  availabilityMode: AvailabilityMode;
+};
 
 const fieldClass = "mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-slate-900 focus:border-green-700 focus:outline-none focus:ring-2 focus:ring-green-100";
 const buttonClass = "rounded-lg bg-emerald-700 px-4 py-3 font-bold text-white disabled:opacity-50";
@@ -29,20 +38,38 @@ export default function AdminConsole() {
   const [section, setSection] = useState<Section>("Operations");
   const [form, setForm] = useState({ email: "", password: "", confirmPassword: "" });
   const [orders, setOrders] = useState<AdminOrder[]>([]);
+  const [fertilizerOrders, setFertilizerOrders] = useState<AdminFertilizerOrder[]>([]);
   const [prices, setPrices] = useState<MarketPrice[]>([]);
   const [advisories, setAdvisories] = useState<WeatherAdvisory[]>([]);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [farmers, setFarmers] = useState<Farmer[]>([]);
+  const [batches, setBatches] = useState<HarvestBatch[]>([]);
+  const [editingBatchId, setEditingBatchId] = useState<string | null>(null);
+  const [listingEditForm, setListingEditForm] = useState<ListingEditForm>({
+    cropType: "Maize", weightKg: "", moistureContentPercent: "0",
+    qualityGrade: "Local-Market", availabilityMode: "HUB_STOCKED"
+  });
+  const [reviewNotes, setReviewNotes] = useState<Record<string, string>>({});
   const [createdAgent, setCreatedAgent] = useState<{ email: string; temporaryPassword: string } | null>(null);
-  const [priceForm, setPriceForm] = useState({ cropType: "Maize", district: "", farmGatePriceGHS: "", marketPriceGHS: "" });
+  const [priceForm, setPriceForm] = useState({
+    cropType: "Maize",
+    scope: "district" as MarketPriceScope,
+    district: "",
+    farmGatePriceGHS: "",
+    marketPriceGHS: ""
+  });
+  const [editingPrice, setEditingPrice] = useState(false);
   const [advisoryForm, setAdvisoryForm] = useState({
     region: "Volta", district: "", language: "en", title: "", message: "", severity: "Info",
     validFrom: new Date().toISOString().slice(0, 10), validUntil: ""
   });
   const [agentForm, setAgentForm] = useState({ displayName: "", email: "" });
   const [busy, setBusy] = useState(false);
+  const [fertilizerActionId, setFertilizerActionId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const pendingFertilizerOrders = fertilizerOrders.filter((order) => order.status === "Pending");
 
   useEffect(() => {
     if (!firebaseConfigured()) {
@@ -59,6 +86,7 @@ export default function AdminConsole() {
           setAuthReady(true);
           return;
         }
+
         try {
           const result = await nextUser.getIdTokenResult(true);
           setRole(typeof result.claims.role === "string" ? result.claims.role : null);
@@ -85,7 +113,23 @@ export default function AdminConsole() {
       setPrices(priceRows);
       setAdvisories(advisoryRows);
       if (requested === "Operations") setOrders(await api<AdminOrder[]>("/orders?all=true"));
-      if (requested === "Agents") setAgents(await api<Agent[]>("/auth/agents"));
+      if (requested === "Agents") {
+        const [agentRows, farmerRows] = await Promise.all([
+          api<Agent[]>("/auth/agents"),
+          api<Farmer[]>("/farmers")
+        ]);
+        setAgents(agentRows);
+        setFarmers(farmerRows);
+      }
+      if (requested === "Fertilizer") setFertilizerOrders(await api<AdminFertilizerOrder[]>("/fertilizer-orders"));
+      if (requested === "Listings") {
+        const [batchRows, farmerRows] = await Promise.all([
+          api<HarvestBatch[]>("/batches"),
+          api<Farmer[]>("/farmers")
+        ]);
+        setBatches(batchRows);
+        setFarmers(farmerRows);
+      }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not load admin workspace data.");
     } finally {
@@ -96,6 +140,25 @@ export default function AdminConsole() {
   useEffect(() => {
     if (role === "admin") void loadSection(section);
   }, [loadSection, role, section]);
+
+  useEffect(() => {
+    if (role !== "admin") return;
+    let active = true;
+    const refreshFertilizerRequests = async () => {
+      try {
+        const requests = await api<AdminFertilizerOrder[]>("/fertilizer-orders");
+        if (active) setFertilizerOrders(requests);
+      } catch (requestError) {
+        if (active) setError(requestError instanceof Error ? requestError.message : "Could not refresh fertilizer requests.");
+      }
+    };
+    void refreshFertilizerRequests();
+    const interval = window.setInterval(() => void refreshFertilizerRequests(), 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+    };
+  }, [role]);
 
   async function submitAuth(event: React.FormEvent) {
     event.preventDefault();
@@ -140,6 +203,7 @@ export default function AdminConsole() {
     await firebaseSignOut(getFirebaseAuth());
     setRole(null);
     setOrders([]);
+    setFertilizerOrders([]);
     setAgents([]);
     setError("");
     setNotice("");
@@ -154,15 +218,37 @@ export default function AdminConsole() {
         method: "PUT",
         body: JSON.stringify({
           ...priceForm,
+          district: priceForm.scope === "national" ? NATIONAL_MARKET_DISTRICT : priceForm.district.trim(),
           farmGatePriceGHS: Number(priceForm.farmGatePriceGHS),
           marketPriceGHS: Number(priceForm.marketPriceGHS)
         })
       });
-      setNotice("District price published and available to buyers and farmers.");
+      setNotice(priceForm.scope === "national"
+        ? "National benchmark published. It is used only when a district price is unavailable."
+        : editingPrice ? "District price updated." : "District price published and available to buyers and farmers.");
+      setEditingPrice(false);
+      setPriceForm({ cropType: "Maize", scope: "district", district: "", farmGatePriceGHS: "", marketPriceGHS: "" });
       await loadSection("Prices");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not publish price.");
     }
+  }
+
+  function editPrice(price: MarketPrice) {
+    const national = isNationalMarketPrice(price);
+    setPriceForm({
+      cropType: price.cropType,
+      scope: national ? "national" : "district",
+      district: national ? "" : price.district,
+      farmGatePriceGHS: String(price.farmGatePriceGHS),
+      marketPriceGHS: String(price.marketPriceGHS)
+    });
+    setEditingPrice(true);
+  }
+
+  function cancelPriceEdit() {
+    setEditingPrice(false);
+    setPriceForm({ cropType: "Maize", scope: "district", district: "", farmGatePriceGHS: "", marketPriceGHS: "" });
   }
 
   async function saveAdvisory(event: React.FormEvent) {
@@ -205,6 +291,33 @@ export default function AdminConsole() {
     }
   }
 
+  async function updateFertilizerStatus(order: AdminFertilizerOrder) {
+    const nextStatus = order.status === "Pending" ? "Approved"
+      : order.status === "Approved" ? "Dispatched"
+        : order.status === "Dispatched" ? "Delivered"
+          : null;
+    if (!nextStatus) return;
+    if (nextStatus === "Delivered" && !window.confirm("Confirm that the farmer has received this fertilizer?")) return;
+
+    setError("");
+    setNotice("");
+    setFertilizerActionId(order.id);
+    try {
+      await api(`/fertilizer-orders/${encodeURIComponent(order.id)}/status`, {
+        method: "PATCH",
+        body: JSON.stringify({ status: nextStatus })
+      });
+      setNotice(nextStatus === "Approved" ? "Fertilizer request confirmed."
+        : nextStatus === "Dispatched" ? "Fertilizer dispatch recorded."
+          : "Farmer receipt recorded.");
+      await loadSection("Fertilizer");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not update fertilizer request.");
+    } finally {
+      setFertilizerActionId(null);
+    }
+  }
+
   async function createAgent(event: React.FormEvent) {
     event.preventDefault();
     setError("");
@@ -233,6 +346,70 @@ export default function AdminConsole() {
       setNotice("Agent access disabled.");
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Could not disable agent.");
+    }
+  }
+
+  async function assignFarmer(farmerId: string, agentId: string) {
+    setError("");
+    setNotice("");
+    try {
+      await api(`/farmers/${encodeURIComponent(farmerId)}/agent`, {
+        method: "PATCH",
+        body: JSON.stringify({ agentId: agentId || null })
+      });
+      setNotice(agentId ? "Farmer assigned to the field agent." : "Farmer assignment cleared.");
+      await loadSection("Agents");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not update farmer assignment.");
+    }
+  }
+
+  function editListing(batch: HarvestBatch) {
+    setEditingBatchId(batch.batchId);
+    setListingEditForm({
+      cropType: batch.cropType,
+      weightKg: String(batch.weightKg),
+      moistureContentPercent: String(batch.moistureContentPercent),
+      qualityGrade: batch.qualityGrade,
+      availabilityMode: batch.availabilityMode || (batch.status === "Forecasted" ? "PRE_HARVEST" : "HUB_STOCKED")
+    });
+  }
+
+  async function saveListingEdit(batchId: string) {
+    setError("");
+    setNotice("");
+    try {
+      await api(`/batches/${encodeURIComponent(batchId)}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          ...listingEditForm,
+          weightKg: Number(listingEditForm.weightKg),
+          moistureContentPercent: Number(listingEditForm.moistureContentPercent),
+          status: listingEditForm.availabilityMode === "PRE_HARVEST" ? "Forecasted" : "Harvested"
+        })
+      });
+      setEditingBatchId(null);
+      setNotice("Listing updated and returned to pending review.");
+      await loadSection("Listings");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not update listing.");
+    }
+  }
+
+  async function reviewListing(batchId: string, status: "Approved" | "Rejected") {
+    const note = reviewNotes[batchId] || "";
+    setError("");
+    setNotice("");
+    try {
+      await api(`/batches/${encodeURIComponent(batchId)}/review`, {
+        method: "PATCH",
+        body: JSON.stringify({ status, note })
+      });
+      setReviewNotes((current) => ({ ...current, [batchId]: "" }));
+      setNotice(status === "Approved" ? "Listing approved and visible to buyers." : "Listing rejected with feedback for correction.");
+      await loadSection("Listings");
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not review listing.");
     }
   }
 
@@ -273,13 +450,14 @@ export default function AdminConsole() {
       </section>}
 
       {role === "admin" && <div className="mx-auto max-w-7xl px-5 pb-12">
-        <nav className="mt-5 flex gap-2 overflow-x-auto pb-2">{(["Operations", "Prices", "Advisories", "Agents"] as Section[]).map((item) =>
-          <button key={item} onClick={() => setSection(item)} className={`shrink-0 rounded-lg px-4 py-2 text-sm font-bold ${section === item ? "bg-emerald-800 text-white" : "bg-emerald-50 text-emerald-950"}`}>{item}</button>
+        <nav className="mt-5 flex gap-2 overflow-x-auto pb-2">{(["Operations", "Prices", "Advisories", "Agents", "Fertilizer", "Listings"] as Section[]).map((item) =>
+          <button key={item} onClick={() => setSection(item)} className={`shrink-0 rounded-lg px-4 py-2 text-sm font-bold ${section === item ? "bg-emerald-800 text-white" : "bg-emerald-50 text-emerald-950"}`}>{item}{item === "Fertilizer" && pendingFertilizerOrders.length > 0 ? ` · ${pendingFertilizerOrders.length}` : ""}</button>
         )}</nav>
         {loading && <p className="py-8 text-slate-600">Loading console data…</p>}
         {!loading && section === "Operations" && <section className="py-5">
           <h2 className="text-2xl font-black">Business operations</h2>
           <p className="mt-1 text-slate-600">Review buyer fulfillment requests. Accepting a request reserves supply; it does not collect payment.</p>
+          {pendingFertilizerOrders.length > 0 && <button onClick={() => setSection("Fertilizer")} role="status" className="mt-4 w-full rounded-lg border border-amber-300 bg-amber-50 p-4 text-left font-bold text-amber-950">New fertilizer requests need attention ({pendingFertilizerOrders.length}). View requests →</button>}
           <div className="mt-4 overflow-x-auto rounded-xl bg-white shadow-sm"><table className="w-full min-w-[950px] text-left"><thead className="bg-emerald-50"><tr>{["Order", "Buyer", "Batches", "Quantity / tier", "Total", "Status", "Action"].map((item) => <th className="p-3" key={item}>{item}</th>)}</tr></thead><tbody>
             {orders.map((order) => <tr className="border-t" key={order.id}>
               <td className="p-3">{order.id}</td><td className="p-3">{order.buyerName || order.buyerId}</td><td className="p-3">{order.batchIds.join(", ")}</td>
@@ -290,14 +468,33 @@ export default function AdminConsole() {
           </tbody></table>{!orders.length && <p className="p-6 text-slate-500">No buyer requests.</p>}</div>
         </section>}
         {!loading && section === "Prices" && <section className="grid gap-6 py-5 md:grid-cols-2">
-          <form onSubmit={savePrice} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish crop prices</h2><p className="mt-2 text-sm text-slate-600">Published market prices appear to buyers and farmers and drive buyer quote calculations.</p>
-            <label className="mt-4 block text-sm font-bold">Crop<select className={fieldClass} value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })}>{SUPPORTED_CROPS.map((crop) => <option key={crop}>{crop}</option>)}</select></label>
-            <label className="mt-3 block text-sm font-bold">District<input className={fieldClass} value={priceForm.district} onChange={(event) => setPriceForm({ ...priceForm, district: event.target.value })} required /></label>
+          <form onSubmit={savePrice} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">{editingPrice ? "Edit published price" : "Publish crop prices"}</h2><p className="mt-2 text-sm text-slate-600">District prices take precedence. National benchmarks are used only when a district price is not available. Enter all prices in GHS per kg.</p>
+            <label className="mt-4 block text-sm font-bold">Crop<select disabled={editingPrice} className={fieldClass} value={priceForm.cropType} onChange={(event) => setPriceForm({ ...priceForm, cropType: event.target.value })}>{SUPPORTED_CROPS.map((crop) => <option key={crop}>{crop}</option>)}</select></label>
+            <label className="mt-3 block text-sm font-bold">Price applies to<select disabled={editingPrice} className={fieldClass} value={priceForm.scope} onChange={(event) => setPriceForm({ ...priceForm, scope: event.target.value as MarketPriceScope, district: "" })}><option value="district">One district</option><option value="national">National benchmark fallback</option></select></label>
+            {priceForm.scope === "district"
+              ? <label className="mt-3 block text-sm font-bold">District<input disabled={editingPrice} className={fieldClass} value={priceForm.district} onChange={(event) => setPriceForm({ ...priceForm, district: event.target.value })} required /></label>
+              : <p className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">This benchmark is shown only when no price exists for a farmer's district.</p>}
             <label className="mt-3 block text-sm font-bold">Farm-gate price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.farmGatePriceGHS} onChange={(event) => setPriceForm({ ...priceForm, farmGatePriceGHS: event.target.value })} required /></label>
             <label className="mt-3 block text-sm font-bold">Buyer market price (GHS/kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={priceForm.marketPriceGHS} onChange={(event) => setPriceForm({ ...priceForm, marketPriceGHS: event.target.value })} required /></label>
-            <button className={`${buttonClass} mt-5`}>Publish price</button>
+            <div className="mt-5 flex flex-wrap gap-2"><button className={buttonClass}>{editingPrice ? "Save price changes" : priceForm.scope === "national" ? "Publish benchmark" : "Publish district price"}</button>{editingPrice && <button type="button" onClick={cancelPriceEdit} className="rounded-lg border px-4 py-3 font-bold">Cancel edit</button>}</div>
           </form>
-          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Published price list</h2>{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="mt-3 rounded-lg border p-3"><strong>{price.cropType} · {price.district}</strong><p>Farm gate GHS {price.farmGatePriceGHS.toFixed(2)}/kg · Market GHS {price.marketPriceGHS.toFixed(2)}/kg</p><small>Updated {new Date(price.updatedAt).toLocaleString()}</small></article>)}</div>
+          <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Published price list</h2>{prices.map((price) => <article key={`${price.cropType}-${price.district}`} className="mt-3 rounded-lg border p-3"><div className="flex items-start justify-between gap-3"><strong>{price.cropType} · {isNationalMarketPrice(price) ? "National benchmark" : price.district}</strong><button type="button" onClick={() => editPrice(price)} className="rounded border px-3 py-1 text-sm font-bold text-emerald-900">Edit</button></div><p className="mt-1">Farm gate GHS {price.farmGatePriceGHS.toFixed(2)}/kg · Market GHS {price.marketPriceGHS.toFixed(2)}/kg</p><small>Updated {new Date(price.updatedAt).toLocaleString()}</small></article>)}</div>
+        </section>}
+        {!loading && section === "Fertilizer" && <section className="py-5">
+          <h2 className="text-2xl font-black">Fertilizer requests</h2>
+          <p className="mt-1 text-slate-600">Confirm requests, record dispatch, and mark delivery only after the farmer has received the fertilizer.</p>
+          {fertilizerOrders.map((order) => {
+            const nextStatus = order.status === "Pending" ? "Approved"
+              : order.status === "Approved" ? "Dispatched"
+                : order.status === "Dispatched" ? "Delivered"
+                  : null;
+            const actionLabel = order.status === "Pending" ? "Confirm request"
+              : order.status === "Approved" ? "Mark dispatched"
+                : order.status === "Dispatched" ? "Mark received by farmer"
+                  : null;
+            return <article key={order.id} className="mt-3 rounded-xl border bg-white p-4 shadow-sm"><div className="flex flex-wrap items-start justify-between gap-2"><strong>{order.farmerName || `Farmer ${order.farmerId}`}{order.district ? ` · ${order.district}` : ""}</strong><span className={`rounded-full px-3 py-1 text-sm font-bold ${order.status === "Pending" ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-900"}`}>{order.status}</span></div><p className="mt-2">{order.bagsQuantity} bag{order.bagsQuantity === 1 ? "" : "s"} · {order.seasonalWindow}</p>{order.deliveredAt && <p className="mt-1 text-sm text-slate-600">Received {new Date(order.deliveredAt).toLocaleString()}</p>}<div className="mt-3 flex flex-wrap items-center gap-2"><small className="text-slate-500">Request {order.id}</small>{nextStatus && actionLabel && <button disabled={fertilizerActionId === order.id} onClick={() => void updateFertilizerStatus(order)} className="rounded-lg bg-emerald-700 px-3 py-2 text-sm font-bold text-white disabled:opacity-50">{fertilizerActionId === order.id ? "Updating…" : actionLabel}</button>}</div></article>;
+          })}
+          {!fertilizerOrders.length && <p className="mt-4 rounded-lg bg-white p-5 text-slate-600">No fertilizer requests yet.</p>}
         </section>}
         {!loading && section === "Advisories" && <section className="grid gap-6 py-5 md:grid-cols-2">
           <form onSubmit={saveAdvisory} className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-2xl font-black">Publish weather / seasonal update</h2><p className="mt-2 text-sm text-slate-600">Published advisories appear on the public landing page and farmer app feed.</p>
@@ -320,6 +517,35 @@ export default function AdminConsole() {
             {createdAgent && <div className="mt-5 rounded-lg border border-amber-300 bg-amber-50 p-4"><strong>Copy this once and give it to the agent</strong><p>Email: {createdAgent.email}</p><p className="break-all font-mono">Temporary password: {createdAgent.temporaryPassword}</p></div>}
           </form>
           <div className="rounded-2xl bg-white p-6 shadow-sm"><h2 className="text-xl font-black">Agent accounts</h2>{agents.map((agent) => <article key={agent.uid} className="mt-3 flex items-center justify-between rounded-lg border p-3"><span><strong>{agent.displayName || agent.email}</strong><small className="block text-slate-500">{agent.email} · {agent.disabled ? "Disabled" : "Active"}</small></span>{!agent.disabled && <button onClick={() => void disableAgent(agent.uid)} className="rounded border border-red-400 px-3 py-2 text-sm font-bold text-red-700">Disable</button>}</article>)}</div>
+          <div className="rounded-2xl bg-white p-6 shadow-sm md:col-span-2"><h2 className="text-xl font-black">Farmer assignments</h2><p className="mt-1 text-sm text-slate-600">Agents can access only farmers assigned here. Assign existing self-registered and USSD farmers or transfer a farmer to another agent.</p>
+            {farmers.map((farmer) => <article key={farmer.id} className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><span><strong>{farmer.fullName}</strong><small className="block text-slate-500">{farmer.phoneNumber} · {farmer.district}, {farmer.region}</small></span><select className={`${fieldClass} max-w-sm`} value={farmer.registeredByAgentId || ""} onChange={(event) => void assignFarmer(farmer.id, event.target.value)}><option value="">Unassigned</option>{agents.map((agent) => <option key={agent.uid} value={agent.uid} disabled={agent.disabled}>{agent.displayName || agent.email}{agent.disabled ? " (disabled)" : ""}</option>)}</select></article>)}
+            {!farmers.length && <p className="mt-3 text-slate-500">No farmer profiles are registered.</p>}
+          </div>
+        </section>}
+        {!loading && section === "Listings" && <section className="py-5">
+          <h2 className="text-2xl font-black">Produce listing review</h2>
+          <p className="mt-1 text-slate-600">New and corrected listings stay hidden from buyers until approved. Existing listings without a review status remain visible as legacy listings.</p>
+          {batches.map((batch) => {
+            const farmer = farmers.find((item) => item.id === batch.farmerId);
+            const reviewStatus = batch.listingReviewStatus || "Legacy · already published";
+            const activeListing = ["Forecasted", "Harvested"].includes(batch.status);
+            return <article key={batch.batchId} className="mt-4 rounded-xl border bg-white p-4 shadow-sm">
+              <div className="flex flex-wrap items-start justify-between gap-3"><div><strong>{batch.cropType} · {batch.weightKg} kg · {batch.qualityGrade}</strong><p className="text-sm text-slate-600">{batch.batchId} · {farmer?.fullName || batch.farmerId} · {farmer?.district || "District unknown"}</p><p className="mt-1 text-sm font-bold">Review: {reviewStatus}{batch.listingReviewNote ? ` · ${batch.listingReviewNote}` : ""}</p></div>{activeListing ? <button onClick={() => editListing(batch)} className="rounded border px-3 py-2 font-bold text-emerald-900">Correct listing</button> : <span className="text-sm text-slate-500">Closed batch · read-only</span>}</div>
+              {editingBatchId === batch.batchId && activeListing && <div className="mt-4 grid gap-3 rounded-lg bg-slate-50 p-4 md:grid-cols-2">
+                <label className="text-sm font-bold">Crop<select className={fieldClass} value={listingEditForm.cropType} onChange={(event) => setListingEditForm({ ...listingEditForm, cropType: event.target.value as CropType })}>{SUPPORTED_CROPS.map((crop) => <option key={crop}>{crop}</option>)}</select></label>
+                <label className="text-sm font-bold">Quantity (kg)<input type="number" min="0.01" step="0.01" className={fieldClass} value={listingEditForm.weightKg} onChange={(event) => setListingEditForm({ ...listingEditForm, weightKg: event.target.value })} /></label>
+                <label className="text-sm font-bold">Moisture (%)<input type="number" min="0" max="100" step="0.1" className={fieldClass} value={listingEditForm.moistureContentPercent} onChange={(event) => setListingEditForm({ ...listingEditForm, moistureContentPercent: event.target.value })} /></label>
+                <label className="text-sm font-bold">Quality grade<select className={fieldClass} value={listingEditForm.qualityGrade} onChange={(event) => setListingEditForm({ ...listingEditForm, qualityGrade: event.target.value as HarvestBatch["qualityGrade"] })}>{["Export-Grade", "Processing-Grade", "Local-Market"].map((grade) => <option key={grade}>{grade}</option>)}</select></label>
+                <label className="text-sm font-bold">Availability<select className={fieldClass} value={listingEditForm.availabilityMode} onChange={(event) => setListingEditForm({ ...listingEditForm, availabilityMode: event.target.value as AvailabilityMode })}><option value="HUB_STOCKED">Harvested / ready stock</option><option value="PRE_HARVEST">Pre-harvest forecast</option></select></label>
+                <div className="flex items-end gap-2"><button onClick={() => void saveListingEdit(batch.batchId)} className={buttonClass}>Save correction</button><button onClick={() => setEditingBatchId(null)} className="rounded-lg border px-4 py-3 font-bold">Cancel</button></div>
+              </div>}
+              {activeListing && batch.listingReviewStatus !== "Approved" && <div className="mt-4 flex flex-wrap items-center gap-2">
+                {batch.listingReviewStatus !== "Pending" && <button onClick={() => void reviewListing(batch.batchId, "Approved")} className="rounded-lg bg-emerald-700 px-4 py-2 font-bold text-white">Approve for buyers</button>}
+                {batch.listingReviewStatus !== "Rejected" && <><input className={`${fieldClass} max-w-md`} value={reviewNotes[batch.batchId] || ""} onChange={(event) => setReviewNotes((current) => ({ ...current, [batch.batchId]: event.target.value }))} placeholder="Reason required if rejecting" /><button onClick={() => void reviewListing(batch.batchId, "Rejected")} className="rounded-lg border border-red-400 px-4 py-2 font-bold text-red-700">Reject</button></>}
+              </div>}
+            </article>;
+          })}
+          {!batches.length && <p className="mt-4 rounded-lg bg-white p-5 text-slate-600">No produce listings have been submitted.</p>}
         </section>}
       </div>}
     </main>

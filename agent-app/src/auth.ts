@@ -10,11 +10,14 @@ const config = {
 };
 
 function getWebAuth() {
+  return getAuth(getAgentWebApp());
+}
+
+export function getAgentWebApp() {
   if (!config.apiKey || !config.authDomain || !config.projectId || !config.appId) {
     throw new Error("Firebase sign-in is not configured. Set the EXPO_PUBLIC_FIREBASE_* variables and rebuild.");
   }
-  const app = getApps().length ? getApps()[0] : initializeApp(config);
-  return getAuth(app);
+  return getApps().length ? getApps()[0] : initializeApp(config);
 }
 
 export function agentFirebaseConfigured() {
